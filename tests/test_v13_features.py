@@ -118,8 +118,8 @@ class V13FeaturesTests(unittest.TestCase):
                 hub._execute(nxt[0])
             self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0], "waiting_user")
 
-            # @codex should ONLY queue codex (kind='direct'), then return to waiting_user without waking claude/gemini!
-            hub.discuss_reply(tid, "@codex 请单独细化一下缓存失效策略")
+            # Mid-sentence Chinese @mention (even without trailing space!) ONLY queues codex, then returns to waiting_user!
+            hub.discuss_reply(tid, "前面大家的分析我同意，@codex请单独细化一下缓存失效策略")
             queued = hub.db.execute("SELECT id, to_agent, kind FROM messages WHERE task_id=? AND status='queued'", (tid,)).fetchall()
             self.assertEqual(len(queued), 1)
             self.assertEqual((queued[0]["to_agent"], queued[0]["kind"]), ("codex", "direct"))
@@ -129,11 +129,13 @@ class V13FeaturesTests(unittest.TestCase):
             self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0], "waiting_user")
             self.assertEqual(hub.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND status='queued'", (tid,)).fetchone()[0], 0)
 
-            # @Antigravity display-name alias also resolves to gemini
-            hub.discuss_reply(tid, "@Antigravity 你补充一句监控指标")
-            q2 = hub.db.execute("SELECT id, to_agent, kind FROM messages WHERE task_id=? AND status='queued'", (tid,)).fetchone()
-            self.assertEqual((q2["to_agent"], q2["kind"]), ("gemini", "direct"))
-            hub._execute(q2["id"])
+            # Multi-@mention in one reply (@claude and @Antigravity) queues both in order while skipping codex; email addresses are ignored!
+            hub.discuss_reply(tid, "如有问题联系 ops@codex.com；另外 @Antigravity 和 @claude 你们俩再补充一句监控指标")
+            q_multi = hub.db.execute("SELECT id, to_agent, kind FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid", (tid,)).fetchall()
+            self.assertEqual([(r["to_agent"], r["kind"]) for r in q_multi], [("gemini", "direct"), ("claude", "direct")])
+            for r in q_multi:
+                hub._execute(r["id"])
+            self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0], "waiting_user")
 
             # Pin codex's direct conclusion and verify task_brief receives it as top-priority consensus
             pin_res = hub.toggle_pin(codex_mid)

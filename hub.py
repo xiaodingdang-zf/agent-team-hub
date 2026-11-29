@@ -690,23 +690,43 @@ class Hub:
         self._emit_event("refresh", {"task_id": task_id})
         return task_id
 
-    def _resolve_discuss_target(self, task, content: str, explicit_target: str = "") -> tuple[str | None, int | None]:
+    def _resolve_discuss_targets(self, task, content: str, explicit_target: str = "") -> list[tuple[str, int]]:
         agents = json.loads(task["agents"])
-        cand = str(explicit_target or "").strip()
-        if not cand:
-            m = re.match(r"^@([^\s@:：,，]+)", str(content or "").strip())
-            cand = m.group(1) if m else ""
-        if not cand:
-            return None, None
-        low = cand.lower()
+        aliases: list[tuple[str, str, int]] = []
         for idx, ag in enumerate(agents):
             spec = self.custom.get(ag)
-            label = (spec["label"] if spec else {"gemini": "Antigravity"}.get(ag, ag)).lower()
-            if low in (ag.lower(), label):
-                return ag, idx
+            label = (spec["label"] if spec else {"gemini": "Antigravity"}.get(ag, ag)).strip()
+            aliases.append((ag.lower(), ag, idx))
+            if label and label.lower() != ag.lower():
+                aliases.append((label.lower(), ag, idx))
+        # Longest alias first so e.g. @qwen-coder beats @qwen
+        aliases.sort(key=lambda x: -len(x[0]))
+
         if explicit_target:
+            low = str(explicit_target).strip().lower()
+            for al, ag, idx in aliases:
+                if low == al:
+                    return [(ag, idx)]
             raise ValueError(f"{explicit_target} 不在本场群聊成员中")
-        return None, None
+
+        text = str(content or "")
+        found: list[tuple[str, int]] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"(?<![A-Za-z0-9._%+-])@", text):
+            tail = text[m.end():]
+            tail_low = tail.lower()
+            for al, ag, idx in aliases:
+                if not tail_low.startswith(al):
+                    continue
+                nxt = tail[len(al):len(al) + 1]
+                # Prevent @codex from matching @codex.com or @codex_extra, while allowing @codex你看看 or @codex：
+                if nxt and nxt.isascii() and (nxt.isalnum() or nxt in "_-."):
+                    continue
+                if ag not in seen:
+                    seen.add(ag)
+                    found.append((ag, idx))
+                break
+        return found
 
     def discuss_reply(self, task_id: str, content: str, attachments: list[str] | None = None, target_agent: str = "") -> str:
         content = str(content).strip()
@@ -719,7 +739,7 @@ class Hub:
                 raise ValueError("Discussion is not active")
             count = self.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND speaker NOT IN ('多多哥','系统')", (task_id,)).fetchone()[0]
             if count >= MAX_DISCUSS_MESSAGES: raise ValueError("Discussion message limit")
-            direct_agent, direct_idx = self._resolve_discuss_target(task, content, target_agent)
+            direct_targets = self._resolve_discuss_targets(task, content, target_agent)
             paused = task["status"] in ("waiting_user", "failed", "hop_limit")
             next_round = task["round"] + paused
             mid = uuid.uuid4().hex
@@ -727,12 +747,15 @@ class Hub:
             try:
                 self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,round,speaker,output,finished_at,event_at,attachments) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (mid, task_id, "多多哥", "", content, "done", 0, next_round, "多多哥", content, now(), time.time(), json.dumps(names)))
-                if direct_agent is not None and direct_idx is not None:
-                    removed = [a for a in json.loads(task["removed_agents"]) if a != direct_agent]
-                    if len(removed) != len(json.loads(task["removed_agents"])):
+                if direct_targets:
+                    target_names = {ag for ag, _ in direct_targets}
+                    old_removed = json.loads(task["removed_agents"])
+                    removed = [a for a in old_removed if a not in target_names]
+                    if len(removed) != len(old_removed):
                         self.db.execute("UPDATE tasks SET removed_agents=? WHERE id=?", (json.dumps(removed), task_id))
                     self.db.execute("UPDATE tasks SET status='queued',round=?,round_limit=MAX(round_limit,?),finished_at=NULL WHERE id=?", (next_round, next_round, task_id))
-                    self._queue_discuss(task_id, direct_agent, next_round, direct_idx, kind="direct")
+                    for d_ag, d_idx in direct_targets:
+                        self._queue_discuss(task_id, d_ag, next_round, d_idx, kind="direct")
                 elif paused:
                     agents = json.loads(task["agents"])
                     removed = set(json.loads(task["removed_agents"]))
