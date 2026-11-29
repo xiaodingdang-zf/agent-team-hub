@@ -2,32 +2,42 @@
 
 # Agent Team Hub
 
-**让多个 AI 在同一个页面里开会、分工、互相验收**
+**让多个 AI 在同一个工作台里圆桌开会、拆解派活、隔离写码、同题比稿与互相验收**
 
-一个跑在你自己电脑上的多 AI 协作平台。Claude、Codex、Gemini、DeepSeek、Kimi、通义千问、GLM、本地模型……
-用你自己的 API Key 或者已登录的订阅账号，把它们拉进同一个群聊或任务里。
+一个跑在你自己电脑上的**零依赖多 AI 团队编排与工程协作中心**。把 Claude Code、Codex、Antigravity (Gemini)、DeepSeek、Kimi、通义千问、智谱 GLM 与本地 Ollama 模型拉进同一个房间——用你自己的 API Key 或已登录的订阅 CLI，先开会碰撞共识，再放进独立 Git Worktree 沙盒并行干活、自动跑测试自愈、审阅代码 Diff、在线预览交付物。
 
-[功能](#功能) · [支持的 AI](#支持的-ai) · [快速开始](#快速开始) · [部署](#部署) · [配置](#配置) · [使用](#使用) · [安全](#安全设计) · [常见问题](#常见问题)
+[核心功能](#核心功能) · [支持的 AI](#支持的-ai) · [快速开始](#快速开始) · [部署](#部署) · [配置](#配置) · [使用指南](#使用指南) · [安全设计](#安全设计) · [常见问题](#常见问题)
 
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776AB) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
 
-> *English: A local, stdlib-only web hub where many AIs (Claude, Codex, Gemini, DeepSeek, Kimi, Qwen, GLM, local models, …) discuss, split work and review each other. Bring your own API keys or your own signed-in CLI subscriptions. The UI is in Chinese.*
+> *English: A local, zero-dependency multi-AI orchestration & coding hub where Claude Code, Codex, Gemini/Antigravity, DeepSeek, Kimi, Qwen, GLM, and local models discuss in group chats, split DAG tasks under a Leader, compete in isolated Git Worktree arenas, self-heal against test gates, and review code diffs—all using your own API keys or signed-in CLI subscriptions. Bilingual UI (`中文 / EN`).*
 
 ![群聊界面](assets/screenshots/group-chat.png)
 
-## 功能
+## 核心功能
 
-- **群聊讨论**：最多 4 个 AI 按顺序轮流发言，你随时插话、拍板，想聊几轮就聊几轮。聊长了会自动带上前情摘要，也可以一键「总结并续聊」。
-- **任务执行**：
-  - *流水线*：按顺序接力，上一个的输出交给下一个。
-  - *Leader 模式*：指定一个 AI 当组长，负责拆分任务、分派、验收；需要你拍板时给出选项和推荐，你点「按推荐来」就行。
-  - 群聊讨论出结论后，可以「转为任务」，自动生成任务书。
-- **开发模式**：给任务指定一个项目目录，带工具的 AI（Claude Code / Codex / Antigravity）直接在里面写代码、跑测试。目录会自动初始化成 git 仓库，每一步前后都存快照，随时可回滚。
-- **图片和文件**：群聊和任务里可以发图片、PDF、Word、Excel、代码等（单个文件最大 20 MB）；能看图的 AI 会真的去看，文档会转成文字给所有 AI。
-- **一键接入 40+ 种 AI**：设置页选服务商就自动填好地址、协议和推荐模型，还能直接从服务商拉取当前可用的模型列表。
-- **稳定优先**：所有状态存 SQLite；每次调用都有超时；服务重启后自动续上没做完的工作；AI 需要登录时会暂停并提示，不会卡死。
+- **⚡ 实时流式工作台（SSE Live Stream & 工具轨迹）**：告别干等转圈，逐字实时看到各 AI 的思考过程、正在调用的工具（`Read` / `Edit` / `Bash`）、正文输出以及 Token 消耗与成功率统计。
+- **💬 群聊会商 + `@点名追问` + `📌 共识置顶`**：
+  - 最多 4 个 AI 轮流头脑风暴或正反辩论，支持随时插话、自动滚动前情摘要与「总结并续聊」。
+  - 支持 **`@成员名` 单独点名追问**（只有被点名的 AI 回复一轮，不触发全员刷屏）。
+  - 支持 **`📌 标为结论`** 高亮置顶关键共识；一键「转为任务」自动生成结构化任务书，置顶结论作为最高优先级决定。
+- **🧭 四种任务协作编排**：
+  - **Leader 模式（支持并行 DAG）**：指定一位组长拆解子任务（无依赖子任务自动并行启动）、居中答疑、逐项验收打回，最后汇总验收报告；同一开发任务内自动复用 CLI 会话上下文（`--resume`）。
+  - **⚔️ 同题竞技场（Arena PK）**：选 2–4 个 AI 在各自独立的 Git Worktree 沙盒里并行同题实现，跑完自动门禁后由裁判横向打分推荐，你点一下即可将胜出方案 Squash 合并回主项目。
+  - **流水线 / 自由接力（HANDOFF）**：按既定顺序流转或由 AI 按需点名移交下一位。
+- **✋ 运行中随时「打断并纠偏」**：看到实时流发现 AI 跑偏时，无需取消整单重来——一键中断当前子进程（可选还原该步未提交文件改动），输入新指令即可原地重跑当前步，保留前置全部进度。
+- **🔀 Git Worktree 隔离沙盒 + 行级 Diff 审阅 + 门禁自愈**：
+  - **零污染隔离开发**：支持在独立 Worktree 分支修改代码（连你自己正在开发的 Git 仓库也能安全隔离，绝不弄脏当前工作区）。
+  - **网页内代码审阅**：彩色 Unified Diff 视图、**点击任意代码行直接添加修改批注**打回返工、快照回滚、一键合并主分支或直接创建 GitHub PR；支持粘贴 GitHub Issue / PR 链接一键导入为任务。
+  - **确定性门禁与自动自愈**：配置验收命令（如 `pytest -q` / `npm test`）后，平台每步自动实跑检验；若未通过，自动将报错堆栈发回给执行 AI 原地修复重跑（最多自愈 2 次），全绿后再交卷。
+- **🎭 岗位角色卡 + 🧠 项目长期记忆 + ⏰ 定时自动任务 + 📂 交付物在线预览**：
+  - 给不同 AI 设定持久岗位人设（毒舌架构师、极简老兵、产品经理等）；为项目沉淀跨任务长期记忆（支持一键从已完成任务自动提炼踩坑经验，不污染项目 Git）。
+  - 内置持久化定时调度器（支持每天、工作日、每周、或固定分钟间隔自动创建运行任务）。
+  - 网页内直接预览交付目录中的 **Markdown 文档、沙盒交互式 HTML 网页原型、CSV/TSV 表格、图片与源码**，支持跨任务全文检索、对话一键归档收纳与 `⌘Enter` 快捷发送。
+- **🔔 多端通知与安全远程访问**：支持浏览器标签页提醒、桌面通知，以及飞书 / 企业微信 / 钉钉 / Slack / Discord / Bark Webhook 手机推送；支持 `--remote` 强随机 Token 鉴权（配合 Tailscale 手机随时随地拍板）。
+- **零依赖 · 稳定优先**：纯 Python 3.11+ 标准库 + 单文件原生前端，无需 `pip install` 或 `npm build`；SQLite WAL 持久化，崩溃/重启自动恢复中断任务。
 
 ## 支持的 AI
 
@@ -83,8 +93,9 @@ python3 hub.py
 ### 方式一：前台运行（试用 / 任何系统）
 
 ```sh
-python3 hub.py                 # 默认端口 8787
-python3 hub.py --port 9000     # 换端口
+python3 hub.py                 # 默认仅本机访问 http://127.0.0.1:8787
+python3 hub.py --port 9000     # 自定义端口
+python3 hub.py --remote        # 开启远程鉴权模式（终端会打印带一次性强随机 Token 的访问链接，适合配合 Tailscale 用手机访问）
 ```
 
 按 `Ctrl+C` 停止。
@@ -186,9 +197,10 @@ chmod 600 ~/.config/agent-team-hub/minimax.env
 
 | 内容 | 位置 | 会进 git 吗 |
 |---|---|---|
-| 设置、自定义 AI 列表 | `~/.config/agent-team-hub/settings.json` | 不会 |
-| API Key | `~/.config/agent-team-hub/<编号>.env`（权限 600） | 不会 |
-| 任务、群聊、消息 | 项目目录下的 `hub.sqlite3` | 不会（已 gitignore） |
+| 设置、岗位角色卡、自定义 AI 列表 | `~/.config/agent-team-hub/settings.json` | 不会 |
+| API Key / Webhook 地址 | `~/.config/agent-team-hub/<编号>.env`、`webhook.env`（权限 600） | 不会 |
+| 任务、群聊、消息、定时任务 | 项目目录下的 `hub.sqlite3` | 不会（已 gitignore） |
+| Git Worktree 隔离沙盒 / 项目长期记忆 | `worktrees/`、`memories/` | 不会（已 gitignore） |
 | 每次 AI 输出、上传的附件 | `runs/<任务ID>/` | 不会 |
 | 运行日志 | `logs/hub.log`（单个最大 2 MB，保留 3 份） | 不会 |
 
@@ -201,31 +213,35 @@ chmod 600 ~/.config/agent-team-hub/minimax.env
 | `AGENT_HUB_DEV_ROOT` | 首次启动时的开发目录（之后以设置页为准） | `~/AgentProjects` |
 | `AGENT_HUB_PORT` / `AGENT_HUB_LABEL` | 仅 `scripts/*.sh` 使用 | `8787` / `com.agent-team-hub` |
 
-## 使用
+## 使用指南
 
-### 群聊
+### 群聊会商
 
-左侧「发起群聊」：写话题 → 选首段轮数 → **按点击顺序**选参与者（发言顺序就是点选顺序）→ 开始。
+左侧「发起群聊」：可直接点场景模板（选题脑暴 / 正反辩论 / 上线会审）或写话题 → 选首段轮数 → **按点击顺序**选参与者 → 开始（支持 `⌘Enter` 提交）。
 
-- 每段讨论结束后等你回复；你的回复会开启新一轮。AI 正在发言时你发的话，会插在下一位发言之前。
-- 一场讨论最多 400 条 AI 发言；聊长了点「总结并续聊」，AI 会写一份摘要，然后带着摘要开新的一场。
-- 某个 AI 连续两轮失败会被移出，修好后可以拉回同一场讨论。
-- 讨论出结论后，点「转为任务」生成任务书，交给 Leader 执行。
+- **单独点名追问**：点输入框上方 `@成员名` 胶囊（或每条 AI 回复下的 `💬 @追问它`），本轮**只有被点名的 AI 回答**，避免全员刷屏。
+- **标定共识结论**：对拍板认可的发言点 **`📌 标为结论`**，结论会置顶汇总；点右上角 **「转为任务」** 自动生成任务书时，标定结论作为最高优先级决定写入。
+- **运行中纠偏 & 归档收纳**：发言跑偏可随时点 **`✋ 打断纠偏`**；聊完的旧讨论可点 **`🗄️ 归档`** 收纳隐藏，随时在左侧「🗄️ 已归档」找回。
 
-### 任务
+### 任务编排
 
-「新建任务」里选模式：
+「新建任务」支持一键粘贴 **GitHub Issue / PR 链接**（或 `owner/repo#12`）导入，可选四种执行模式：
 
-- **流水线**：勾选顺序就是执行顺序，上一个的输出交给下一个。AI 可以在回复末尾写 `HANDOFF: 编号: 说明` 把活转给其他参与者（最多转 8 次）。
-- **Leader**：选一个组长，它负责拆分子任务、派给成员、逐个验收，最后出报告。可以勾选「每步确认」，每一步都等你点头。
+- **Leader 模式（默认推荐）**：选一位组长负责拆分子任务（支持无依赖子任务**并行推进**）、解答成员疑问、逐个验收打回，最后写总验收报告。
+- **⚔️ 竞技场 PK（Arena）**：选 2–4 位 AI 同题独立实现（开发模式下各自拥有独立 Git Worktree 分支），完成后结合门禁结果由裁判横向对比推荐，你点一下即可采纳合并最优方案。
+- **流水线 / 接力 HANDOFF**：按点击顺序依次接力，或由 AI 在末尾写 `HANDOFF: 编号: 说明` 动态移交（上限 8 跳）。
+- **高频效率动作**：支持运行中 **`✋ 打断纠偏`**、右上角 **`🔁 复用配置`** 快速再来一单、点 **`⏰ 存为定时`** 设为每日/每周/固定间隔自动运行，以及跨历史会话全文搜索。
 
-### 开发模式
+### 开发模式与沙盒审阅
 
-在任务表单里填一个项目目录（必须在设置里的「开发目录」下面，不存在会自动创建），任务就进入开发模式：
+在任务表单里选择项目目录（位于设置里的「开发目录」下），即进入工程开发模式：
 
-- Claude Code、Codex、Antigravity 在该目录里真实读写文件、运行命令，单步最长 30 分钟。
-- 其他「纯文字」AI 的回复，由平台保存成项目里的 Markdown 文件。
-- 目录会自动初始化成 git 仓库，每一步前后自动提交快照。
+- **Git Worktree 隔离沙盒**：默认推荐勾选，AI 在独立分支读写代码、运行测试（单步最长 30 分钟），绝不污染你主目录当前文件；同任务多步自动续接 Claude Code / Codex 会话上下文。
+- **确定性门禁与报错自愈**：填写自动验收命令（如 `pytest -q`、`python3 -m unittest`、`npm test`）后，每步结束平台自动实跑；若报错，自动将堆栈打回给该 AI 原地修复重跑（最多自愈 2 次）。
+- **代码 Diff 审阅与交付物预览**：
+  - 点 **`🔀 代码变更 / Diff`**：查看彩色改动统计、点击任意代码行下修改批注打回返工、回滚任意快照、一键 Squash 合并回主项目或创建 GitHub PR。
+  - 点 **`📂 交付文件`**：在线直接渲染预览 Markdown 文档、沙盒交互式 HTML 原型、CSV/TSV 表格、图片与源码。
+  - 点 **`🧠 项目记忆`**：沉淀跨任务长期生效的项目红线与踩坑经验（支持一键 **`✨ 从当前任务提炼经验`**，存储在平台本地不脏项目 Git）。
 
 ### 外部程序投递（可选）
 
@@ -243,7 +259,7 @@ chmod 600 ~/.config/agent-team-hub/minimax.env
 
 ## 安全设计
 
-- **只监听本机**：服务只绑定 `127.0.0.1`，拒绝其他来源的请求。**没有登录认证，不要把端口转发到公网或局域网。**
+- **默认只监听本机**：不加 `--remote` 时服务严格绑定 `127.0.0.1` 并校验 `Host` 与 `Origin`，拒绝任何外部或跨站请求；开启 `--remote` 时强制要求 256-bit 随机 Token（常量时间比对 + `HttpOnly` Cookie），切勿裸奔暴露在公网。
 - **Key 不离开配置目录**：Key 存在 `~/.config/agent-team-hub/`（权限 600），网页和 HTTP 接口永远不返回 Key。调用 API 的是独立子进程，Key 不会出现在命令行参数里，错误信息中出现 Key 会被抹掉。
 - **只用官方入口**：只调用官方 API 或官方 CLI 的非交互模式；不操作 GUI、不开 tmux 或伪终端、不替你登录。子进程的标准输入是关闭的，遇到登录或确认提示会直接判定为「需要登录」并暂停，不会卡住。
 - **有界执行**：每次调用都有超时，超时后连同所有子进程一起结束；输出上限 4 MB。
@@ -290,16 +306,18 @@ CLI 类：在终端运行一次对应命令完成登录，然后回到设置页�
 ## 项目结构
 
 ```text
-hub.py              Web 服务 + 调度器 + SQLite（主程序）
-adapters.py         调用各 AI 的适配层（CLI / API）
-providers.py        设置页的服务商目录
-openai_worker.py    通用 API 调用子进程（OpenAI / Anthropic 协议）
-minimax_worker.py   内置 MiniMax 调用子进程
-settings.py         设置与 Key 的读写
-static/index.html   前端（单文件，无构建）
-scripts/            macOS launchd 启停脚本
-tests/              单元测试（全部用假 AI 和本机假 API，不消耗额度）
-SPEC.md             设计说明（稳定性原则）
+hub.py              Web 服务 + SSE 事件总线 + 编排调度器 + SQLite（主程序）
+adapters.py         各 AI 适配层（CLI JSONL 实时流、会话续接 --resume、API 流式监听）
+git_ops.py          Git Worktree 隔离沙盒、Diff 解析、回滚、Squash 合并、PR 与自动门禁
+extras.py           定时任务计算、项目长期记忆存储、交付文件安全浏览与预览
+providers.py        设置页 40+ 服务商目录预设
+openai_worker.py    通用 API 流式调用子进程（OpenAI / Anthropic 协议）
+minimax_worker.py   内置 MiniMax 流式调用子进程
+settings.py         设置、角色卡、Webhook 与 API Key（0600 权限）读写
+static/index.html   前端工作台（单文件原生 HTML/CSS/JS，中英双语，无构建依赖）
+scripts/            macOS launchd 常驻启停脚本
+tests/              全套离线单元测试（假 AI 与本机假 API，零额度消耗）
+SPEC.md             架构与稳定性设计说明
 ```
 
 ## 开发与测试

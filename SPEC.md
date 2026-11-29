@@ -110,3 +110,13 @@
 - 先 `agy --help` 找非交互/单次提问参数与输出格式；极小测试 1 次（"1+1=?"）。不读 `~/.gemini/antigravity-cli/` 下任何文件内容。
 - 不再使用 `/opt/homebrew/bin/gemini`（IneligibleTierError）。
 - 通过后跑真实接力 Gemini(agy) → Codex → MiniMax 连续 3 次。
+
+## 6. v1.1 架构演进（保持零依赖与全部稳定性铁律）
+
+在不破坏第 2 节全部十条稳定性铁律（无交互 PTY、`stdin=DEVNULL`、硬超时杀进程组、SQLite WAL 崩溃恢复、密钥零泄露）的前提下，新增以下工程与协作能力：
+
+1. **SSE 实时事件总线（`GET /api/events`）**：子进程非阻塞管道 + 原子流文件双通道推送思考状态、正文增量、工具轨迹（JSONL 解析）与 Token 统计；前端保留定时轮询作为断流兜底。
+2. **Git Worktree 隔离沙盒（`git_ops.py`）**：通过 `git worktree add` 在 `worktrees/` 创建独立分支工作区，`agent-team-hub` 标记仅写入子工作区私有 gitdir，确保用户主仓库零污染；支持彩色 Diff、代码行级批注返工、快照回滚、Squash 合并与创建 PR。
+3. **同题竞技场（`mode="arena"`）与并行 DAG**：支持多位 AI 在各自独立 Worktree 并行实现同一需求并由裁判评审；Leader 模式支持 `depends_on` 无依赖子任务并行调度与 CLI `--resume` 会话续接（过期自动降级新会话）。
+4. **确定性门禁与报错自愈（`verify_cmd`）**：每步完成后自动运行校验命令，未通过时自动触发最多 2 次原地自愈修复。
+5. **运行中打断纠偏、点名追问、角色卡、项目记忆、定时调度与交付物预览（`extras.py`）**：支持进程组中断重跑（`steer`）、群聊 `@mention` 单点回复与 `pinned` 共识置顶、持久岗位人设、不污染项目仓库的长期记忆（含自动经验提炼）、SQLite 持久化周期任务、对话归档收纳，以及带路径穿越防护的网页内交付物渲染预览。

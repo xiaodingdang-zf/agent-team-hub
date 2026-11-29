@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
+import hmac
 import html
+from http.cookies import SimpleCookie
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 import re
+import secrets
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -22,6 +27,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 import adapters as adapters_mod
+import extras
+import git_ops
 import settings as settings_mod
 from adapters import Adapter, NETWORK_RE, custom_adapter, production_adapters
 
@@ -70,6 +77,7 @@ LEADER_MAX_ASKS = 2         # worker questions the Leader answers per subtask be
 LEADER_MAX_MESSAGES = 240
 PLAN_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 VERDICT_RE = re.compile(r"^[\s>*#_`-]*验收\s*[:：]\s*\**\s*(通过|打回|问多多哥)", re.M)
+ARENA_PICK_RE = re.compile(r"推荐方案\s*[:：]\s*\**`?([a-zA-Z0-9_-]+)`?\**", re.M)
 ESCALATE_RE = re.compile(r"^[\s>*#_`-]*(需要多多哥确认|需要确认)\s*[:：]")
 REDO_MARK = "\n\n【上一版产出】\n"
 SUMMARY_TRIGGER = 6000      # transcript chars before the rolling summary kicks in
@@ -151,7 +159,7 @@ GITIGNORE = ("# 由 Agent Team Hub 创建；大文件和依赖不进快照\n.DS_
 def _git(cwd, *args, timeout=60):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.run(["git", "-c", "user.name=Agent Team Hub", "-c", "user.email=agent-team-hub@localhost", "-c", "commit.gpgsign=false",
-                           "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout, env=env)
+                           "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
 
 
 def ensure_project_repo(path) -> str:
@@ -314,6 +322,11 @@ class Hub:
         self.lock = threading.RLock()
         self.active: set[str] = set()
         self.stop_event = threading.Event()
+        self._live: dict[str, dict] = {}
+        self._event_cond = threading.Condition()
+        self._event_seq = 0
+        self._event_buf: collections.deque[tuple[int, str, dict]] = collections.deque(maxlen=256)
+        self._notified_states: dict[str, str] = {}
         self.db = sqlite3.connect(self.root / "hub.sqlite3", check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -333,12 +346,22 @@ class Hub:
         CREATE TABLE IF NOT EXISTS agents (
           name TEXT PRIMARY KEY, status TEXT NOT NULL, detail TEXT, checked_at TEXT);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS schedules (
+          id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, agents TEXT NOT NULL,
+          mode TEXT NOT NULL, leader TEXT NOT NULL DEFAULT '', project_dir TEXT NOT NULL DEFAULT '',
+          use_worktree INTEGER NOT NULL DEFAULT 0, verify_cmd TEXT NOT NULL DEFAULT '',
+          spec TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, next_run_at REAL NOT NULL DEFAULT 0,
+          last_run_at TEXT NOT NULL DEFAULT '', last_task_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
         """)
         for table, columns in {
             "tasks": {"round": "INTEGER NOT NULL DEFAULT 0", "round_limit": "INTEGER NOT NULL DEFAULT 0", "removed_agents": "TEXT NOT NULL DEFAULT '[]'", "summary": "TEXT NOT NULL DEFAULT ''", "summary_upto": "REAL NOT NULL DEFAULT -1",
                       "confirm_steps": "INTEGER NOT NULL DEFAULT 0", "notes": "TEXT NOT NULL DEFAULT '[]'", "pending_mid": "TEXT", "pending_kind": "TEXT", "project_dir": "TEXT NOT NULL DEFAULT ''", "git_note": "TEXT NOT NULL DEFAULT ''",
-                      "leader": "TEXT NOT NULL DEFAULT ''", "plan": "TEXT NOT NULL DEFAULT ''", "files": "TEXT NOT NULL DEFAULT '[]'", "plan_index": "INTEGER NOT NULL DEFAULT 0", "source_chat": "TEXT NOT NULL DEFAULT ''"},
-            "messages": {"round": "INTEGER NOT NULL DEFAULT 0", "speaker": "TEXT", "visible_transcript_hash": "TEXT", "event_at": "REAL", "attachments": "TEXT NOT NULL DEFAULT '[]'", "kind": "TEXT NOT NULL DEFAULT ''", "sub_index": "INTEGER NOT NULL DEFAULT -1"},
+                      "leader": "TEXT NOT NULL DEFAULT ''", "plan": "TEXT NOT NULL DEFAULT ''", "files": "TEXT NOT NULL DEFAULT '[]'", "plan_index": "INTEGER NOT NULL DEFAULT 0", "source_chat": "TEXT NOT NULL DEFAULT ''",
+                      "worktree_dir": "TEXT NOT NULL DEFAULT ''", "worktree_branch": "TEXT NOT NULL DEFAULT ''", "base_commit": "TEXT NOT NULL DEFAULT ''",
+                      "verify_cmd": "TEXT NOT NULL DEFAULT ''", "merge_status": "TEXT NOT NULL DEFAULT ''", "arena_meta": "TEXT NOT NULL DEFAULT '{}'",
+                      "agent_sessions": "TEXT NOT NULL DEFAULT '{}'", "archived": "INTEGER NOT NULL DEFAULT 0"},
+            "messages": {"round": "INTEGER NOT NULL DEFAULT 0", "speaker": "TEXT", "visible_transcript_hash": "TEXT", "event_at": "REAL", "attachments": "TEXT NOT NULL DEFAULT '[]'", "kind": "TEXT NOT NULL DEFAULT ''", "sub_index": "INTEGER NOT NULL DEFAULT -1",
+                         "verify_result": "TEXT NOT NULL DEFAULT ''", "usage_json": "TEXT NOT NULL DEFAULT ''", "tools_json": "TEXT NOT NULL DEFAULT '[]'", "pinned": "INTEGER NOT NULL DEFAULT 0"},
         }.items():
             existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             for column, definition in columns.items():
@@ -359,6 +382,61 @@ class Hub:
         if start_scheduler:
             self.thread = threading.Thread(target=self._loop, name="scheduler", daemon=True)
             self.thread.start()
+
+    def _emit_event(self, kind: str, payload: dict):
+        with self._event_cond:
+            self._event_seq += 1
+            self._event_buf.append((self._event_seq, kind, payload))
+            self._event_cond.notify_all()
+
+    def _maybe_notify_webhook(self, task_id: str):
+        with self.lock:
+            row = self.db.execute("SELECT title,mode,status,pending_kind FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row or row["mode"] == "discuss":
+                return
+            st = row["status"]
+            sig = f"{st}:{row['pending_kind'] or ''}"
+            if self._notified_states.get(task_id) == sig or st not in ("waiting_user", "done", "failed", "hop_limit"):
+                return
+            self._notified_states[task_id] = sig
+            title = row["title"]
+            pkind = row["pending_kind"] or ""
+        wh = settings_mod.load_webhook()
+        if not wh:
+            return
+        labels = {
+            "waiting_user": f"⏸ 等你拍板（{'AI 提问' if pkind == 'question' else '竞技场选优' if pkind == 'arena' else '步骤确认'}）",
+            "done": "✅ 任务已完成",
+            "failed": "❌ 任务异常暂停",
+            "hop_limit": "⚠️ 达到步数上限暂停",
+        }
+        threading.Thread(
+            target=settings_mod.send_webhook,
+            args=(wh, labels.get(st, st), f"任务：{title}\nID：{task_id[:12]}"),
+            kwargs={"extra": {"task_id": task_id, "status": st}},
+            daemon=True,
+        ).start()
+
+    def _active_dir(self, task, agent_name: str = "") -> str:
+        if not task or not task["project_dir"]:
+            return ""
+        if task["mode"] == "arena" and agent_name:
+            meta = self._arena_of(task)
+            wt = ((meta.get("slots") or {}).get(agent_name) or {}).get("worktree_dir") or ""
+            if wt:
+                return wt
+        return task["worktree_dir"] or task["project_dir"]
+
+    @staticmethod
+    def _arena_of(task) -> dict:
+        try:
+            d = json.loads(task["arena_meta"] or "{}")
+            return d if isinstance(d, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _save_arena(self, task_id: str, meta: dict):
+        self.db.execute("UPDATE tasks SET arena_meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), task_id))
 
     def _recover_running(self):
         with self.lock:
@@ -458,11 +536,12 @@ class Hub:
             parts.append(piece); size += len(piece)
         return "\n".join(parts)
 
-    def _copy_to_project(self, task, names: list) -> dict:
+    def _copy_to_project(self, task, names: list, target_dir: str = "") -> dict:
         """Dev mode: put the originals under <project>/资料/ so agents with file tools can open them."""
         out = {}
-        if not task["project_dir"] or not names: return out
-        dest = Path(task["project_dir"]) / "资料"
+        active = target_dir or self._active_dir(task)
+        if not active or not names: return out
+        dest = Path(active) / "资料"
         try: dest.mkdir(parents=True, exist_ok=True)
         except OSError: return out
         for path in self.attachment_paths(task["id"], names):
@@ -485,12 +564,14 @@ class Hub:
             return "\n\n【多多哥提供的文件】\n" + self.files_text(task["id"], names, copied=copied)
         except ValueError: return ""
 
-    def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None) -> str:
+    def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None, use_worktree: bool = False, verify_cmd: str = "") -> str:
         title, goal, initiator = str(title).strip(), str(goal).strip(), str(initiator).strip()
         if not title or len(title) > 200 or not goal or len(goal) > 20000 or not initiator or len(initiator) > 100:
             raise ValueError("Invalid title, goal, or initiator")
-        if mode not in ("pipeline", "relay", "discuss", "leader") or not agents or len(agents) > (4 if mode == "discuss" else MAX_HOPS) or len(set(agents)) != len(agents):
+        if mode not in ("pipeline", "relay", "discuss", "leader", "arena") or not agents or len(agents) > (4 if mode in ("discuss", "arena") else MAX_HOPS) or len(set(agents)) != len(agents):
             raise ValueError("Invalid mode or agent list")
+        if mode == "arena" and len(agents) < 2:
+            raise ValueError("竞技场（PK）模式请至少选 2 位参赛 AI")
         if mode == "discuss" and (type(rounds) is not int or not 1 <= rounds <= 4):
             raise ValueError("Invalid discussion rounds")
         names = attachments or []
@@ -498,19 +579,23 @@ class Hub:
             raise ValueError("Invalid task id")
         if mode == "discuss" and project_dir not in (None, ""): raise ValueError("Dev mode is only for tasks, not discussions")
         leader = str(leader or "").strip()
+        contenders = list(agents) if mode == "arena" else []
         if mode == "leader":
             if not leader: raise ValueError("Leader 模式要先选一位 Leader")
             if leader not in agents: agents = list(agents) + [leader]
             if len(agents) > 5: raise ValueError("Invalid mode or agent list")
+        elif mode == "arena":
+            if not leader: leader = contenders[0]
+            if leader not in agents: agents = list(agents) + [leader]
         elif leader: raise ValueError("Only Leader mode takes a leader")
         source_chat = str(source_chat or "").strip()
         if source_chat and (mode == "discuss" or not TASK_ID.fullmatch(source_chat)): raise ValueError("Invalid source chat")
         project_dir = validate_project_dir(project_dir, self.dev_root, (ROOT, self.root), create=False) if mode != "discuss" else ""
-        git_note = ""
-        if project_dir:
-            Path(project_dir).mkdir(parents=True, exist_ok=True)
-            git_note = ensure_project_repo(project_dir)
-            git_snapshot(project_dir, f"[hub] 任务开始前：{title[:60]}")
+        verify_cmd = str(verify_cmd or "").strip()
+        if len(verify_cmd) > 500 or "\x00" in verify_cmd:
+            raise ValueError("验收命令格式无效（上限 500 字符）")
+        if verify_cmd and not project_dir:
+            raise ValueError("只有填写了项目目录（开发模式）才能配置自动验收命令")
         with self.lock:
             if task_id and self.db.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone(): raise ValueError("Task id exists")
             if names: self.attachment_paths(task_id, names)
@@ -519,12 +604,33 @@ class Hub:
                 if name not in self.adapters or not row or row["status"] in ("manual", "unavailable", "needs_login"):
                     raise ValueError(f"Agent {name} is unavailable")
             task_id, message_id = task_id or uuid.uuid4().hex, uuid.uuid4().hex
-            if project_dir: Path(project_dir).mkdir(parents=True, exist_ok=True)
+        git_note = ""
+        worktree_dir = worktree_branch = base_commit = ""
+        arena_meta: dict = {}
+        if project_dir:
+            Path(project_dir).mkdir(parents=True, exist_ok=True)
+            git_note = ensure_project_repo(project_dir)
+            git_snapshot(project_dir, f"[hub] 任务开始前：{title[:60]}")
+            info = git_ops.repo_info(project_dir)
+            base_commit = info.get("head") or ""
+            if mode == "arena":
+                slots = {}
+                for c in contenders:
+                    wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=c)
+                    slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
+                arena_meta = {"contenders": contenders, "judge": leader, "slots": slots, "winner": "", "recommended": ""}
+                git_note = f"竞技场隔离沙盒：已为 {', '.join(contenders)} 各创建独立 Git Worktree 分支并行开发，互不干扰"
+            elif use_worktree:
+                wt = git_ops.create_worktree(project_dir, self.root, task_id)
+                worktree_dir, worktree_branch, base_commit, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
+        elif mode == "arena":
+            arena_meta = {"contenders": contenders, "judge": leader, "slots": {c: {"status": "queued"} for c in contenders}, "winner": "", "recommended": ""}
+        with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir,worktree_dir,worktree_branch,base_commit,verify_cmd,arena_meta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (task_id, title, goal, json.dumps(agents), mode, initiator, "queued", now(), 1 if mode == "discuss" else 0, rounds if mode == "discuss" else 0,
-                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir))
+                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir, worktree_dir, worktree_branch, base_commit, verify_cmd, json.dumps(arena_meta, ensure_ascii=False)))
                 if git_note: self.db.execute("UPDATE tasks SET git_note=? WHERE id=?", (git_note, task_id))
                 if names and mode != "discuss": self.db.execute("UPDATE tasks SET files=? WHERE id=?", (json.dumps(names), task_id))
                 if names and mode == "discuss":
@@ -542,6 +648,12 @@ class Hub:
                     row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                     self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
                                     (message_id, task_id, initiator, leader, self._plan_prompt(row), "queued", 1, 0, "plan", -1))
+                elif mode == "arena":
+                    self.db.execute("UPDATE tasks SET leader=? WHERE id=?", (leader, task_id))
+                    row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                    for idx_c, c in enumerate(contenders):
+                        self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                        (uuid.uuid4().hex, task_id, initiator, c, self._arena_work_prompt(row, c), "queued", idx_c + 1, idx_c, "arena_work", idx_c))
                 else:
                     self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,round,speaker) VALUES(?,?,?,?,?,?,?,?,?,?)",
                                     (message_id, task_id, initiator, agents[0], goal if mode == "discuss" else f"Title: {title}\nGoal: {goal}", "queued", 1, 0, 1 if mode == "discuss" else 0, agents[0]))
@@ -550,10 +662,34 @@ class Hub:
                 self.db.execute("ROLLBACK")
                 raise
             if names and mode != "discuss" and project_dir:
-                self._copy_to_project(self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone(), names)
-            return task_id
+                row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if mode == "arena":
+                    for c in contenders:
+                        self._copy_to_project(row, names, self._active_dir(row, c))
+                else:
+                    self._copy_to_project(row, names)
+        self._emit_event("refresh", {"task_id": task_id})
+        return task_id
 
-    def discuss_reply(self, task_id: str, content: str, attachments: list[str] | None = None) -> str:
+    def _resolve_discuss_target(self, task, content: str, explicit_target: str = "") -> tuple[str | None, int | None]:
+        agents = json.loads(task["agents"])
+        cand = str(explicit_target or "").strip()
+        if not cand:
+            m = re.match(r"^@([^\s@:：,，]+)", str(content or "").strip())
+            cand = m.group(1) if m else ""
+        if not cand:
+            return None, None
+        low = cand.lower()
+        for idx, ag in enumerate(agents):
+            spec = self.custom.get(ag)
+            label = (spec["label"] if spec else {"gemini": "Antigravity"}.get(ag, ag)).lower()
+            if low in (ag.lower(), label):
+                return ag, idx
+        if explicit_target:
+            raise ValueError(f"{explicit_target} 不在本场群聊成员中")
+        return None, None
+
+    def discuss_reply(self, task_id: str, content: str, attachments: list[str] | None = None, target_agent: str = "") -> str:
         content = str(content).strip()
         names = attachments or []
         if (not content and not names) or len(content) > 10000: raise ValueError("Invalid reply")
@@ -564,6 +700,7 @@ class Hub:
                 raise ValueError("Discussion is not active")
             count = self.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND speaker NOT IN ('多多哥','系统')", (task_id,)).fetchone()[0]
             if count >= MAX_DISCUSS_MESSAGES: raise ValueError("Discussion message limit")
+            direct_agent, direct_idx = self._resolve_discuss_target(task, content, target_agent)
             paused = task["status"] in ("waiting_user", "failed", "hop_limit")
             next_round = task["round"] + paused
             mid = uuid.uuid4().hex
@@ -571,7 +708,13 @@ class Hub:
             try:
                 self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,round,speaker,output,finished_at,event_at,attachments) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (mid, task_id, "多多哥", "", content, "done", 0, next_round, "多多哥", content, now(), time.time(), json.dumps(names)))
-                if paused:
+                if direct_agent is not None and direct_idx is not None:
+                    removed = [a for a in json.loads(task["removed_agents"]) if a != direct_agent]
+                    if len(removed) != len(json.loads(task["removed_agents"])):
+                        self.db.execute("UPDATE tasks SET removed_agents=? WHERE id=?", (json.dumps(removed), task_id))
+                    self.db.execute("UPDATE tasks SET status='queued',round=?,round_limit=MAX(round_limit,?),finished_at=NULL WHERE id=?", (next_round, next_round, task_id))
+                    self._queue_discuss(task_id, direct_agent, next_round, direct_idx, kind="direct")
+                elif paused:
                     agents = json.loads(task["agents"])
                     removed = set(json.loads(task["removed_agents"]))
                     index = next((i for i, agent in enumerate(agents) if agent not in removed), None)
@@ -583,7 +726,8 @@ class Hub:
                 self.db.execute("ROLLBACK")
                 raise
             self._export_thread(task_id)
-            return mid
+        self._emit_event("refresh", {"task_id": task_id})
+        return mid
 
     def resume_discussion(self, task_id: str) -> str:
         """Resume a failed discussion using an already recorded user reply, without creating one."""
@@ -637,11 +781,11 @@ class Hub:
             self.db.execute("UPDATE tasks SET status='done',finished_at=? WHERE id=?", (now(), task_id))
             self._export_thread(task_id)
 
-    def _queue_discuss(self, task_id: str, agent: str, round_no: int, index: int):
+    def _queue_discuss(self, task_id: str, agent: str, round_no: int, index: int, kind: str = ""):
         count = self.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND speaker NOT IN ('多多哥','系统')", (task_id,)).fetchone()[0]
         mid = uuid.uuid4().hex
-        self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,round,speaker) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (mid, task_id, "群聊", agent, "", "queued", count + 1, index, round_no, agent))
+        self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,round,speaker,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (mid, task_id, "群聊", agent, "", "queued", count + 1, index, round_no, agent, kind))
 
     def _discuss_entries(self, task_id, exclude_id=None):
         """Finished discussion entries as (event_at, text), oldest first."""
@@ -672,9 +816,10 @@ class Hub:
             transcript = "\n".join(entries)
             if len(transcript) > 6000:
                 transcript = transcript[:1200] + "\n（中间内容已截断）\n" + transcript[-4700:]
+        direct_hint = "（本条是多多哥单独 @点名追问你，请直接针对他最新的问题深入回答，不用客套。）" if (message["kind"] or "") == "direct" else ""
         prompt = (f"你是多多哥本地 agent 团队成员 {message['to_agent']}。话题：{task['goal']}\n"
                   f"完整讨论记录（按时间）：\n{transcript or '（尚无发言）'}\n"
-                  f"你是 {message['to_agent']}，第 {message['round']} 轮，请接着说。这是群聊发言，不要联网搜索、不要调用工具、不要读写文件；直接回答，默认不超过 400 字，除非多多哥要求详细。")
+                  f"你是 {message['to_agent']}，第 {message['round']} 轮，请接着说。{direct_hint}这是群聊发言，不要联网搜索、不要调用工具、不要读写文件；直接回答，默认不超过 400 字，除非多多哥要求详细。")
         return prompt, hashlib.sha256(transcript.encode()).hexdigest()
 
     def _summarizer(self):
@@ -786,6 +931,15 @@ class Hub:
                 transcript = head + (f"（另有 {skipped} 条较早发言未显示）\n" if skipped else "") + "【发言记录】\n" + "\n".join(tail)
             topic = task["goal"][:6000]
             agents = [a for a in json.loads(task["agents"]) if a in self.adapters]
+            pinned_rows = self.db.execute(
+                "SELECT speaker,to_agent,output FROM messages WHERE task_id=? AND pinned=1 AND status='done' ORDER BY event_at,rowid",
+                (task_id,),
+            ).fetchall()
+            pinned_block = ""
+            if pinned_rows:
+                pinned_block = "\n\n【多多哥在群聊里重点标定的共识结论（最高优先级，必须纳入「已确定的决定」）】\n" + "\n".join(
+                    f"- {r['speaker'] or r['to_agent']}：{(r['output'] or '').strip()[:1500]}" for r in pinned_rows
+                )
         request = ("你是任务书撰写员。多多哥和几个 AI 在群聊里讨论出了一个任务，现在要交给另一批 AI 执行，它们看不到群聊。"
                    "请根据下面的群聊记录写一份任务书，让执行的 AI 不看群聊、也不用回头问多多哥基础问题就能开工。\n"
                    "格式（Markdown，严格按这个顺序）：\n"
@@ -798,7 +952,7 @@ class Hub:
                    "## 背景信息\n关键数字、名称、工具、账号名、文件路径、参考资料等。\n"
                    "要求：只写记录里实际出现的内容，后来推翻的以后来为准，以多多哥的话为最高优先级；不编造、不加新观点；"
                    "不要写成会议纪要，不写谁说了什么，只写结论；总长不超过 1500 字；不要调用工具、不要读写文件；只输出任务书正文。\n\n"
-                   f"【群聊话题】\n{topic}\n\n【群聊记录】\n{transcript}")
+                   f"【群聊话题】\n{topic}{pinned_block}\n\n【群聊记录】\n{transcript}")
         try:
             result = self.adapters[name].run(self._owner(request), self.root / "runs" / task_id / "brief", timeout=240)
         except Exception:
@@ -848,6 +1002,7 @@ class Hub:
 
     def _loop(self):
         last_check = 0.0
+        last_sched = 0.0
         while not self.stop_event.is_set():
             try:
                 self._heartbeat()
@@ -855,6 +1010,9 @@ class Hub:
                 if time.monotonic() - last_check >= 60:
                     self._check_agents()
                     last_check = time.monotonic()
+                if time.monotonic() - last_sched >= 5:
+                    self._check_schedules()
+                    last_sched = time.monotonic()
                 self._dispatch()
             except Exception:
                 logging.exception("Scheduler tick failed")
@@ -884,10 +1042,12 @@ class Hub:
                 self.active.add(name)
                 self.db.execute("UPDATE messages SET status='running',attempts=attempts+1,started_at=?,event_at=?,pid=NULL WHERE id=?", (now(), time.time(), m["id"]))
                 self.db.execute("UPDATE tasks SET status='running',started_at=COALESCE(started_at,?) WHERE id=?", (now(), m["task_id"]))
+                self._emit_event("refresh", {"task_id": m["task_id"]})
                 threading.Thread(target=self._execute, args=(m["id"],), name=f"agent-{name}", daemon=True).start()
 
     def _execute(self, mid: str):
         name = task_id = None
+        stream_file = None
         try:
             with self.lock:
                 early = self.db.execute("SELECT task_id FROM messages WHERE id=?", (mid,)).fetchone()
@@ -915,16 +1075,26 @@ class Hub:
                 else: images = []
             workdir = self.root / "runs" / task_id
             workdir.mkdir(parents=True, exist_ok=True)
-            project_dir = (task["project_dir"] or "") if task["mode"] != "discuss" else ""
+            active_agent = name if (m["kind"] or "") == "arena_work" else ""
+            project_dir = self._active_dir(task, active_agent) if task["mode"] != "discuss" else ""
+            if task["mode"] == "arena" and (m["kind"] or "") == "arena_judge":
+                project_dir = ""
             boundary = DEV_BOUNDARY.format(project_dir=project_dir, forbidden="".join(p + " " for p in self.settings["forbidden_paths"])) if project_dir else BOUNDARY
             if project_dir and name == "gemini":
                 boundary += ("【重要】你在本平台以无人值守方式运行，不能运行任何终端命令（包括 ls、cat、git、python 等），一调用就会被自动拒绝并导致本步失败。"
                              "只用读文件、写文件、搜索文件的工具完成工作；需要运行命令才能验证的内容，写明「未验证（需要运行命令）」，照样给出完整结果，不要停下来。")
-            prompt = boundary + (ASK_HINT if task["mode"] != "discuss" and (m["kind"] or "") not in LEADER_KINDS else "") + f"\nYour role: {name}. Task ID: {task_id}.\nRequest: {m['prompt']}"
+            no_ask_kinds = LEADER_KINDS + ("arena_work", "arena_judge")
+            persona = self._persona_of(name)
+            persona_block = f"\n【你的专属岗位角色设定】{persona}\n" if persona else ""
+            prompt = boundary + persona_block + (ASK_HINT if task["mode"] != "discuss" and (m["kind"] or "") not in no_ask_kinds else "") + f"\nYour role: {name}. Task ID: {task_id}.\nRequest: {m['prompt']}"
             if task["mode"] != "discuss":
                 # Notes 多多哥 added after this step was queued would otherwise be missed.
                 missing = [n for n in json.loads(task["notes"] or "[]") if n not in (m["prompt"] or "")]
                 if missing: prompt += "\n\n多多哥最新补充（优先于前面的理解）：\n" + "\n".join(f"- {n}" for n in missing)
+                if task["project_dir"]:
+                    mem = extras.load_project_memory(self.root, task["project_dir"])
+                    if mem:
+                        prompt += f"\n\n【项目长期记忆与工程规范（跨任务持久生效，请严格遵守）】\n{mem}"
                 prompt += self._files_ctx(task)
             prompt = self._owner(prompt)
             def save_pid(pid):
@@ -935,11 +1105,51 @@ class Hub:
                 kwargs["timeout"] = DEV_TIMEOUT
                 kwargs["project_dir"] = Path(project_dir)
             if images and self._vision(name): kwargs["images"] = images
+            if getattr(self.adapters[name].run, "__func__", None) is Adapter.run:
+                stream_file = workdir / f"{mid}.stream.json"
+                def on_stream(text: str, activity: str, tools: list | tuple = ()):
+                    item = {"mid": mid, "task_id": task_id, "agent": name, "text": text, "activity": activity, "tools": list(tools), "updated_at": time.time()}
+                    with self.lock:
+                        self._live[mid] = item
+                    self._emit_event("stream", item)
+                kwargs["stream_callback"] = on_stream
+                kwargs["stream_file"] = stream_file
+                if project_dir and task["mode"] != "arena":
+                    try:
+                        sess = (json.loads(task["agent_sessions"] or "{}") or {}).get(name) or ""
+                    except ValueError:
+                        sess = ""
+                    if sess:
+                        kwargs["session_id"] = sess
             if project_dir: git_snapshot(project_dir, f"[hub] {task['title'][:50]} · 第 {(m['step_index'] or 0) + 1} 步 {name} 开始前")
             result = self.adapters[name].run(prompt, workdir, **kwargs)
             artifact = workdir / f"{mid}.txt"
             artifact.write_text(result.output, encoding="utf-8")
+            verify_info = None
+            is_work_step = task["mode"] in ("pipeline", "relay") or (m["kind"] or "") in ("work", "arena_work")
+            if result.status == "done" and project_dir and task["verify_cmd"] and is_work_step:
+                if self._toolless(name) and (result.output or "").strip() and (m["kind"] or "") == "arena_work":
+                    try: (Path(project_dir) / f"{name}-方案.md").write_text(result.output, encoding="utf-8")
+                    except OSError: pass
+                verify_info = git_ops.run_verify_command(task["verify_cmd"], project_dir, timeout=120)
             with self.lock:
+                meta_updates = {}
+                if verify_info:
+                    meta_updates["verify_result"] = json.dumps(verify_info, ensure_ascii=False)
+                if getattr(result, "usage", None):
+                    meta_updates["usage_json"] = json.dumps(result.usage, ensure_ascii=False)
+                if getattr(result, "tools", None):
+                    meta_updates["tools_json"] = json.dumps(result.tools, ensure_ascii=False)
+                if meta_updates:
+                    cols = ",".join(f"{k}=?" for k in meta_updates)
+                    self.db.execute(f"UPDATE messages SET {cols} WHERE id=?", (*meta_updates.values(), mid))
+                    m = self.db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+                if getattr(result, "session_id", "") and project_dir and task["mode"] != "arena":
+                    cur_t = self.db.execute("SELECT agent_sessions FROM tasks WHERE id=?", (task_id,)).fetchone()
+                    try: sessions = json.loads((cur_t["agent_sessions"] if cur_t else "") or "{}")
+                    except ValueError: sessions = {}
+                    sessions[name] = result.session_id
+                    self.db.execute("UPDATE tasks SET agent_sessions=? WHERE id=?", (json.dumps(sessions, ensure_ascii=False), task_id))
                 self.db.execute("BEGIN IMMEDIATE")
                 try:
                     self._finish_invocation(mid, m, result, artifact)
@@ -949,12 +1159,19 @@ class Hub:
                     raise
                 self._export_thread(task_id)
                 after = self.db.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
-            if project_dir and after and after["status"] not in ("queued", "running"):
-                git_snapshot(project_dir, f"[hub] {task['title'][:50]} · 第 {(m['step_index'] or 0) + 1} 步 {name} 之后（{after['status']}）")
+                cur_m = self.db.execute("SELECT status FROM messages WHERE id=?", (mid,)).fetchone()
+                was_steered = bool(cur_m and cur_m["status"] == "cancelled")
+            if not was_steered and project_dir and ((m["kind"] or "") == "arena_work" or (after and after["status"] not in ("queued", "running"))):
+                git_snapshot(project_dir, f"[hub] {task['title'][:50]} · 第 {(m['step_index'] or 0) + 1} 步 {name} 之后（{after['status'] if after else 'done'}）")
+            if not was_steered:
+                self._maybe_notify_webhook(task_id)
         except Exception as exc:
             logging.exception("Invocation bookkeeping failed")
             if task_id is None: return
             with self.lock:
+                cur_m = self.db.execute("SELECT status FROM messages WHERE id=?", (mid,)).fetchone()
+                if cur_m and cur_m["status"] == "cancelled":
+                    return
                 self.db.execute("UPDATE messages SET status='failed',finished_at=?,stderr_tail=?,pid=NULL WHERE id=?",
                                 (now(), f"Internal error: {type(exc).__name__}", mid))
                 task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -964,11 +1181,22 @@ class Hub:
                     self._export_thread(task_id)
                 elif task["mode"] != "discuss":
                     self.db.execute("UPDATE tasks SET status='failed',finished_at=? WHERE id=?", (now(), task_id))
+            self._maybe_notify_webhook(task_id)
         finally:
+            if stream_file is not None:
+                try: stream_file.unlink()
+                except OSError: pass
             if name is not None:
-                with self.lock: self.active.discard(name)
+                with self.lock:
+                    self.active.discard(name)
+                    self._live.pop(mid, None)
+            if task_id is not None:
+                self._emit_event("refresh", {"task_id": task_id})
 
     def _finish_invocation(self, mid, m, result, artifact):
+        cur_m = self.db.execute("SELECT status FROM messages WHERE id=?", (mid,)).fetchone()
+        if cur_m and cur_m["status"] == "cancelled":
+            return
         task_id, name = m["task_id"], m["to_agent"]
         task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if task["status"] == "cancelled" or (task["mode"] == "discuss" and task["status"] == "done"):
@@ -995,6 +1223,8 @@ class Hub:
             self.db.execute("UPDATE agents SET status='unavailable',detail='Provider rejected this CLI; manually check entry/account',checked_at=? WHERE name=?", (now(), name))
         if task["mode"] == "discuss":
             self._advance_discuss(task, m, status)
+        elif task["mode"] == "arena":
+            self._arena_after(task, m, status, result.output)
         elif status != "done" and task["mode"] == "leader":
             self._leader_failed(task, m, status)
         elif status != "done":
@@ -1003,7 +1233,52 @@ class Hub:
         else:
             self._after_step(task, m, result.output)
 
+    def _maybe_autofix_verify(self, task, message, output: str) -> bool:
+        """If verify_cmd failed on a dev work step, automatically let the coding agent self-heal up to 2 times."""
+        first = next((line for line in (output or "").splitlines() if line.strip()), "")
+        if QUESTION_RE.match(first) or not message["verify_result"]:
+            return False
+        try:
+            vr = json.loads(message["verify_result"])
+        except ValueError:
+            return False
+        if not vr.get("ran") or vr.get("passed"):
+            return False
+        agent = message["to_agent"]
+        if not agent or self._toolless(agent) or agent == "gemini":
+            return False
+        step_idx = message["step_index"] or 0
+        sub_idx = message["sub_index"]
+        prior = self.db.execute(
+            "SELECT count(*) FROM messages WHERE task_id=? AND from_agent='自动门禁' AND to_agent=? AND step_index=? AND sub_index=?",
+            (task["id"], agent, step_idx, sub_idx),
+        ).fetchone()[0]
+        if prior >= 2:
+            return False
+        if task["mode"] == "leader":
+            total = self.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND to_agent!=''", (task["id"],)).fetchone()[0]
+            if total >= LEADER_MAX_MESSAGES:
+                return False
+        elif (message["hop"] or 0) >= MAX_HOPS:
+            return False
+        base = (message["prompt"] or "").split("\n\n【自动门禁未通过")[0]
+        err_tail = self._clip(vr.get("output") or "（无输出）", 3000)
+        fix_prompt = (
+            f"{base}\n\n【自动门禁未通过 · 第 {prior + 1}/2 次自动自愈修复】\n"
+            f"你刚才完成修改后，平台自动运行验收命令 `{vr.get('command')}` 未通过（exit {vr.get('exit_code')}）：\n"
+            f"```\n{err_tail}\n```\n"
+            "请直接在项目目录里定位根因、修复代码并自行验证通过后汇报，不要跳过报错。"
+        )
+        self.db.execute(
+            "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex, task["id"], "自动门禁", agent, fix_prompt[:40000], "queued", (message["hop"] or 0) + 1, step_idx, message["kind"] or "", sub_idx),
+        )
+        self.db.execute("UPDATE tasks SET status='queued',finished_at=NULL WHERE id=?", (task["id"],))
+        return True
+
     def _after_step(self, task, message, output: str):
+        if self._maybe_autofix_verify(task, message, output):
+            return
         if task["mode"] == "leader":
             self._leader_after(task, message, output)
             return
@@ -1032,7 +1307,7 @@ class Hub:
             if not task or task["mode"] == "discuss" or task["status"] != "waiting_user" or not task["pending_mid"]:
                 raise ValueError("这个任务现在没有等你确认的步骤")
             m = self.db.execute("SELECT * FROM messages WHERE id=?", (task["pending_mid"],)).fetchone()
-            if recommend and task["pending_kind"] != "question" and not (task["mode"] == "leader" and task["pending_kind"] == "review"):
+            if recommend and task["pending_kind"] != "question" and not (task["mode"] == "leader" and task["pending_kind"] == "review") and not (task["mode"] == "arena" and task["pending_kind"] == "arena"):
                 raise ValueError("现在不是 AI 提问的步骤")
             if task["mode"] == "leader" and task["pending_kind"] == "failed" and action not in ("approve", "answer"):
                 raise ValueError("失败的步骤只能重试，或改派给别的成员")
@@ -1045,6 +1320,8 @@ class Hub:
                 self.db.execute("UPDATE tasks SET status='queued',pending_mid=NULL,pending_kind=NULL,finished_at=NULL WHERE id=?", (task_id,))
                 if task["mode"] == "leader":
                     self._leader_step(task, m, action, content, recommend)
+                elif task["mode"] == "arena":
+                    self._arena_step(task, m, action, content, recommend)
                 elif action in ("redo", "answer"):
                     step = (m["step_index"] or 0) + 1
                     label = ("回答（按推荐来）" if recommend else "回答") if action == "answer" else "意见"
@@ -1070,6 +1347,7 @@ class Hub:
                 self.db.execute("ROLLBACK")
                 raise
             self._export_thread(task_id)
+        self._emit_event("refresh", {"task_id": task_id})
 
     # ================================================================ Leader mode
     def _owner(self, text: str) -> str:
@@ -1083,26 +1361,55 @@ class Hub:
     def _toolless(self, name: str) -> bool:
         return name in TOOLLESS or name in self.custom
 
+    def _persona_of(self, name: str) -> str:
+        return str((self.settings.get("personas") or {}).get(name) or "").strip()
+
     def _caps(self, name: str) -> str:
-        if name in LEADER_CAPS: return LEADER_CAPS[name]
+        role = self._persona_of(name)
+        role_note = f"（当前岗位角色：{role[:140]}）" if role else ""
+        if name in LEADER_CAPS: return LEADER_CAPS[name] + role_note
         spec = self.custom.get(name)
-        if not spec: return name
+        if not spec: return name + role_note
         return (f"{name}（显示名 {spec['label']}）：{spec.get('caps') or '通用 AI'}。没有任何工具：不能读写文件、不能联网、不能运行命令，"
-                "只能根据提示里给它的文字写文字；开发模式下平台会把它的回复存成项目里的 Markdown 文件，也会把项目里现有的 Markdown 文档附给它。")
+                "只能根据提示里给它的文字写文字；开发模式下平台会把它的回复存成项目里的 Markdown 文件，也会把项目里现有的 Markdown 文档附给它。" + role_note)
 
     # ---------------------------------------------------------------- settings & custom AIs
     def settings_view(self) -> dict:
         return settings_mod.public_view(self.settings)
 
     def update_settings(self, data: dict) -> dict:
-        owner, root, forbidden = settings_mod.validate_general(data.get("owner_name"), data.get("dev_root"), data.get("forbidden_paths"))
+        has_general = any(k in data for k in ("owner_name", "dev_root", "forbidden_paths"))
+        if has_general:
+            owner, root, forbidden = settings_mod.validate_general(
+                data.get("owner_name", self.settings.get("owner_name")),
+                data.get("dev_root", str(self.dev_root)),
+                data.get("forbidden_paths", self.settings.get("forbidden_paths")),
+            )
+        else:
+            owner, root, forbidden = self.settings["owner_name"], str(self.dev_root), self.settings["forbidden_paths"]
+        personas = settings_mod.validate_personas(data["personas"]) if "personas" in data else dict(self.settings.get("personas") or {})
+        if "webhook_url" in data:
+            settings_mod.save_webhook(data.get("webhook_url") or "")
+        elif data.get("clear_webhook") is True:
+            settings_mod.save_webhook("")
         with self.lock:
-            self.settings.update(owner_name=owner, dev_root=root, forbidden_paths=forbidden)
+            self.settings.update(owner_name=owner, dev_root=root, forbidden_paths=forbidden, personas=personas)
             settings_mod.save(self.settings)
             self.dev_root = Path(root)
             adapters_mod.OWNER_NAME = owner
             adapters_mod.set_forbidden(forbidden)
         return self.settings_view()
+
+    def test_webhook(self, data: dict) -> dict:
+        url = str(data.get("webhook_url") or "").strip() or settings_mod.load_webhook()
+        if not url:
+            raise ValueError("请先填写或保存 Webhook 地址")
+        if not (url.startswith("https://") or settings_mod.LOCAL_URL.fullmatch(url)):
+            raise ValueError("Webhook 地址需要以 https:// 开头")
+        ok, msg = settings_mod.send_webhook(url, "🔔 Webhook 连通测试", "恭喜！当任务完成或需要你拍板确认时，你会收到这条推送。")
+        if not ok:
+            raise ValueError(msg)
+        return {"ok": True, "detail": msg}
 
     def save_custom_agent(self, data: dict) -> dict:
         spec = settings_mod.validate_agent(data)
@@ -1159,8 +1466,10 @@ class Hub:
         parts = [f"任务标题：{task['title']}", f"任务目标 / 任务书（始终以此为准）：\n{task['goal']}"]
         notes = self._notes_text(task)
         if notes: parts.append(notes.strip())
-        if task["project_dir"]: parts.append(f"开发模式：项目目录 {task['project_dir']}（交付物应写进这个目录）")
+        active = self._active_dir(task)
+        if active: parts.append(f"开发模式：项目目录 {active}（交付物应写进这个目录）")
         else: parts.append("普通模式：没有项目目录，交付物就是你回复的文字。")
+        if task["verify_cmd"]: parts.append(f"自动验收门禁命令：{task['verify_cmd']}（执行者完成后平台会自动运行并附上真实结果）")
         return "\n".join(parts)
 
     @staticmethod
@@ -1175,7 +1484,12 @@ class Hub:
     @staticmethod
     def _plan_lines(plan) -> str:
         names = {"pending": "待做", "running": "进行中", "review": "验收中", "rework": "返工中", "passed": "已通过", "escalated": "等多多哥"}
-        return "\n".join(f"{i + 1}. [{s['agent']}] {s['title']}（{names.get(s.get('status'), s.get('status'))}）" for i, s in enumerate(plan))
+        out = []
+        for i, s in enumerate(plan):
+            deps = s.get("depends_on")
+            dep_note = (" · 可并行" if deps == [] and i > 0 else (f" · 依赖 #{',#'.join(str(d + 1) for d in deps)}" if deps else ""))
+            out.append(f"{i + 1}. [{s['agent']}] {s['title']}（{names.get(s.get('status'), s.get('status'))}{dep_note}）")
+        return "\n".join(out)
 
     def _team(self, task):
         return [a for a in json.loads(task["agents"]) if a in self.adapters]
@@ -1186,14 +1500,15 @@ class Hub:
         return (f"你是这个任务的 Leader（负责人）：先把任务拆成子任务、分给团队成员，之后逐个验收，最后写验收报告。现在做第一步：拆分计划。\n\n"
                 f"{self._leader_ctx(task)}\n\n团队成员与能力（只能用这些编号分配）：\n{caps}\n\n"
                 "要求：\n"
-                f"1. 拆成 1–{LEADER_MAX_SUBTASKS} 个子任务，按执行顺序排列；每个子任务只交给一个成员，严格按能力分配（读写文件、跑命令的活不要给做不到的成员）。你自己也可以接子任务。\n"
+                f"1. 拆成 1–{LEADER_MAX_SUBTASKS} 个子任务；每个子任务只交给一个成员，严格按能力分配（读写文件、跑命令的活不要给做不到的成员）。你自己也可以接子任务。\n"
                 "2. 每个子任务写清：要做什么（instructions，含交付物的文件名或形式）、合格标准（acceptance，必须可以检查，例如「项目目录里有 测试方案.md，含用例表、通过标准、风险三节」）。\n"
-                "3. 任务书里「尚未确定」的事项，按其中的推荐做法写进相关子任务，不要留给执行者去问。\n"
-                "4. 子任务之间的产出会自动传给后面的人；没有工具的成员看不到文件，只能看到前面产出的文字。\n"
-                '5. 先用一两句话说总体思路，然后只输出一个 ```json 代码块，格式：{"subtasks":[{"title":"","agent":"","instructions":"","acceptance":""}]}。不要输出别的代码块。'
+                "3. 可选填 `depends_on`（前置子任务的序号数组，从 1 开始，如 `[]` 表示无前置依赖、可与其他不同成员的子任务并行启动；`[1]` 表示等第 1 步验收通过后再跑；不填则默认按顺序串行）。\n"
+                "4. 任务书里「尚未确定」的事项，按其中的推荐做法写进相关子任务，不要留给执行者去问。\n"
+                "5. 子任务之间的产出会自动传给后面的人；没有工具的成员看不到文件，只能看到前面产出的文字。\n"
+                '6. 先用一两句话说总体思路，然后只输出一个 ```json 代码块，格式：{"subtasks":[{"title":"","agent":"","instructions":"","acceptance":"","depends_on":[]}]}。不要输出别的代码块。'
                 + (f"\n\n【需要修改】{feedback}" if feedback else ""))
 
-    def _parse_plan(self, task, output: str):
+    def _parse_plan(self, task, output: str, base_offset: int = 0):
         blocks = PLAN_BLOCK.findall(output or "")
         raw = blocks[-1] if blocks else (output[output.find("{"):output.rfind("}") + 1] if "{" in (output or "") else "")
         try: data = json.loads(raw)
@@ -1202,15 +1517,20 @@ class Hub:
         if not isinstance(items, list) or not 1 <= len(items) <= LEADER_MAX_SUBTASKS:
             return None, f"subtasks 必须是 1–{LEADER_MAX_SUBTASKS} 个子任务的列表"
         team, plan = self._team(task), []
-        for it in items:
+        for idx, it in enumerate(items):
             if not isinstance(it, dict): return None, "每个子任务必须是对象"
             title, ins, acc = (str(it.get(k) or "").strip() for k in ("title", "instructions", "acceptance"))
             if not title or not ins or not acc: return None, "每个子任务都要有 title、instructions、acceptance"
             agent = str(it.get("agent") or "").strip().lower()
             agent = {"antigravity": "gemini"}.get(agent, agent)
             if agent not in team: agent = task["leader"]
+            global_i = base_offset + idx
+            if "depends_on" in it and isinstance(it["depends_on"], list):
+                deps = sorted({int(d) - 1 for d in it["depends_on"] if isinstance(d, int) and 1 <= d <= global_i})
+            else:
+                deps = [global_i - 1] if global_i > 0 else []
             plan.append({"title": title[:120], "agent": agent, "instructions": ins[:4000], "acceptance": acc[:2000],
-                         "status": "pending", "rework": 0, "asks": 0})
+                         "depends_on": deps, "status": "pending", "rework": 0, "asks": 0})
         return plan, ""
 
     def _leader_queue(self, task, to, prompt, kind, sub=-1, frm="hub"):
@@ -1241,7 +1561,7 @@ class Hub:
 
     def _project_docs(self, task, limit=12000) -> str:
         """Markdown files at the top of the project dir, newest first, for agents that cannot read files."""
-        root = Path(task["project_dir"])
+        root = Path(self._active_dir(task))
         try: files = sorted((f for f in root.glob("*.md") if f.is_file() and not f.name.startswith(".")), key=lambda f: f.stat().st_mtime, reverse=True)
         except OSError: return ""
         parts, size = [], 0
@@ -1303,19 +1623,58 @@ class Hub:
         return (f"你是这个任务的 Leader，所有子任务都已验收。请给多多哥写最终验收报告。\n\n{self._leader_ctx(task)}\n\n子任务与验收结论：\n" + "\n".join(rows) +
                 "\n\n格式：## 交付物（文件路径或内容位置）\n## 已验证（附证据）\n## 未验证 / 风险\n## 建议的下一步\n用大白话、简洁。开发模式下可以再快速核对一遍交付文件是否都在。")
 
+    def _leader_schedule(self, task, plan, start_index: int | None = None):
+        """Dispatch all pending subtasks whose DAG dependencies are satisfied (supporting parallel independent subtasks)."""
+        if all(s.get("status") == "passed" for s in plan):
+            has_report = self.db.execute(
+                "SELECT 1 FROM messages WHERE task_id=? AND kind='report' AND status IN ('queued','running')",
+                (task["id"],),
+            ).fetchone()
+            if not has_report:
+                fresh = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+                self._leader_queue(fresh, fresh["leader"], self._report_prompt(fresh, plan), "report")
+            return
+
+        busy_agents = {s["agent"] for s in plan if s.get("status") in ("running", "rework")}
+        dev_writer_busy = bool(task["project_dir"]) and any(
+            not self._toolless(s["agent"]) for s in plan if s.get("status") in ("running", "rework")
+        )
+        started_any = False
+        first_started = None
+        for k, s in enumerate(plan):
+            if start_index is not None and k < start_index:
+                continue
+            if s.get("status") != "pending":
+                continue
+            deps = s.get("depends_on") if isinstance(s.get("depends_on"), list) else ([k - 1] if k > 0 else [])
+            if not all(0 <= d < len(plan) and plan[d].get("status") == "passed" for d in deps):
+                continue
+            ag = s["agent"]
+            if ag in busy_agents:
+                continue
+            is_dev_writer = bool(task["project_dir"]) and not self._toolless(ag)
+            if is_dev_writer and dev_writer_busy:
+                continue
+            s["status"] = "running"
+            busy_agents.add(ag)
+            if is_dev_writer:
+                dev_writer_busy = True
+            if first_started is None:
+                first_started = k
+            started_any = True
+            self._save_plan(task["id"], plan, first_started)
+            fresh = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+            self._leader_queue(fresh, ag, self._work_prompt(fresh, plan, k), "work", k, frm=fresh["leader"])
+        if not started_any:
+            self._save_plan(task["id"], plan)
+
     def _leader_start(self, task, plan, i):
-        plan[i]["status"] = "running"
-        self._save_plan(task["id"], plan, i)
-        task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
-        self._leader_queue(task, plan[i]["agent"], self._work_prompt(task, plan, i), "work", i, frm=task["leader"])
+        self._leader_schedule(task, plan, start_index=i)
 
     def _leader_next(self, task, plan, i):
         plan[i]["status"] = "passed"
         self._save_plan(task["id"], plan)
-        if i + 1 < len(plan): self._leader_start(task, plan, i + 1)
-        else:
-            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
-            self._leader_queue(task, task["leader"], self._report_prompt(task, plan), "report")
+        self._leader_schedule(task, plan)
 
     def _leader_wait(self, task, mid, kind):
         self.db.execute("UPDATE tasks SET status='waiting_user',pending_mid=?,pending_kind=? WHERE id=?", (mid, kind, task["id"]))
@@ -1324,9 +1683,9 @@ class Hub:
         kind, i, plan = m["kind"] or "", m["sub_index"], self._plan_of(task)
         first = next((line for line in (output or "").splitlines() if line.strip()), "")
         if kind == "chat":
-            parsed, _ = self._parse_plan(task, output) if PLAN_BLOCK.search(output or "") else (None, "")
+            offset = len(plan)
+            parsed, _ = self._parse_plan(task, output, base_offset=offset) if PLAN_BLOCK.search(output or "") else (None, "")
             if parsed:
-                offset = len(plan)
                 self._save_plan(task["id"], plan + parsed, offset)
                 self._leader_wait(task, m["id"], "plan")
             else:
@@ -1356,12 +1715,24 @@ class Hub:
             plan[i]["status"] = "review"
             self._save_plan(task["id"], plan)
             saved = ""
-            if self._toolless(m["to_agent"]) and task["project_dir"] and (output or "").strip():
-                target = Path(task["project_dir"]) / self._deliverable_name(plan[i], i)
+            active_dir = self._active_dir(task)
+            if self._toolless(m["to_agent"]) and active_dir and (output or "").strip():
+                target = Path(active_dir) / self._deliverable_name(plan[i], i)
                 try:
                     target.write_text(output, encoding="utf-8")
                     saved = f"（{m['to_agent']} 没有工具，平台已把它的回复原样保存为 {target}，请核对这个文件。）"
                 except OSError: saved = f"（平台尝试把 {m['to_agent']} 的回复保存为 {target} 失败。）"
+            if m["verify_result"]:
+                try:
+                    vr = json.loads(m["verify_result"])
+                    verdict_tag = "通过 (exit 0)" if vr.get("passed") else f"未通过 (exit {vr.get('exit_code')})"
+                    saved = (saved + "\n\n" if saved else "") + (
+                        f"【平台自动执行验收门禁结果（客观事实）】\n命令：{vr.get('command')}\n"
+                        f"结论：{verdict_tag}（耗时 {vr.get('duration')}s）\n"
+                        f"终端输出末尾：\n{self._clip(vr.get('output') or '（无输出）', 2500)}"
+                    )
+                except ValueError:
+                    pass
             self._leader_queue(task, task["leader"], self._review_prompt(task, plan, i, output, saved), "review", i, frm=m["to_agent"])
         elif kind == "answer":
             if ESCALATE_RE.match(first):
@@ -1507,6 +1878,680 @@ class Hub:
             extra = f"你上次验收时问了多多哥：\n{self._clip(m['output'], 2000)}\n\n多多哥的答复：{content}\n请据此给出最终验收结论。"
             self._leader_queue(task, task["leader"], self._review_prompt(task, plan, i, prev["output"] if prev else "", extra), "review", i, frm="多多哥")
 
+    # ================================================================ Arena (Parallel Multi-AI PK) mode
+    def _arena_work_prompt(self, task, agent: str) -> str:
+        active = self._active_dir(task, agent)
+        extra = ""
+        if self._toolless(agent):
+            extra = "\n【重要】你没有任何工具，请直接给出完整的最终方案或完整代码正文。"
+            if active:
+                extra += f"\n平台会把你的回复保存为隔离工作区中的 {agent}-方案.md。"
+        return (f"【同题竞技场（PK 模式）】多位 AI 正在各自独立的环境中并行完成同一项任务，完成后裁判（{task['leader']}）将横向对比质量、完整度与验证结果。\n\n"
+                f"任务标题：{task['title']}\n任务目标：\n{task['goal']}\n"
+                + (f"\n你的独立工作目录：{active}\n" if active else "")
+                + (f"平台自动验收命令：{task['verify_cmd']}（你完成后平台会自动运行此命令检验）\n" if task["verify_cmd"] else "")
+                + extra
+                + "\n请直接交付你最扎实、可验证的完整成果。")
+
+    def _arena_judge_prompt(self, task, meta: dict) -> str:
+        contenders = meta.get("contenders") or []
+        blocks = []
+        for c in contenders:
+            row = self.db.execute(
+                "SELECT * FROM messages WHERE task_id=? AND kind='arena_work' AND to_agent=? ORDER BY rowid DESC LIMIT 1",
+                (task["id"], c),
+            ).fetchone()
+            slot = (meta.get("slots") or {}).get(c) or {}
+            status = row["status"] if row else "missing"
+            v_line = "未配置自动验收命令"
+            if row and row["verify_result"]:
+                try:
+                    vr = json.loads(row["verify_result"])
+                    v_line = f"{'通过' if vr.get('passed') else '失败'} (exit {vr.get('exit_code')}, {vr.get('duration')}s) — {self._clip(vr.get('output') or '', 600)}"
+                except ValueError:
+                    pass
+            diff_line = ""
+            if slot.get("worktree_dir"):
+                gi = git_ops.inspect_git(task["project_dir"], slot["worktree_dir"], slot.get("base_commit") or "", slot.get("branch") or "")
+                if gi.get("enabled"):
+                    fnames = ", ".join(f["path"] for f in gi["files"][:12]) or "无文件改动"
+                    diff_line = f"\nGit 变更统计：{len(gi['files'])} 个文件（+{gi['total_additions']} / -{gi['total_deletions']}）：{fnames}"
+            blocks.append(
+                f"### 参赛者：{c}（状态：{status}）{diff_line}\n自动门禁：{v_line}\n产出内容：\n{self._clip(row['output'] if row else '无输出', 4500)}"
+            )
+        valid = [c for c in contenders if ((meta.get("slots") or {}).get(c) or {}).get("status") == "done"] or contenders
+        return (
+            f"你是本场【同题竞技场】的裁判（{task['leader']}）。请客观评审以下 {len(contenders)} 位参赛 AI 的真实交付结果。\n\n"
+            f"任务标题：{task['title']}\n任务目标：\n{task['goal']}\n\n"
+            + "\n\n".join(blocks)
+            + "\n\n评审要求：\n"
+            f"1. 第一行必须严格写：`推荐方案：<编号>`（只能从 {', '.join(valid)} 里选最优的一位）。\n"
+            "2. 用一个简明 Markdown 表格横向对比各方案（正确性、完成度、门禁/代码质量、优缺点）。\n"
+            "3. 给出采用建议（如果可以把另一位方案的亮点顺手吸收，也用两三句话点明）。"
+        )
+
+    def _arena_after(self, task, m, status: str, output: str):
+        meta = self._arena_of(task)
+        kind = m["kind"] or ""
+        if kind == "arena_work":
+            agent = m["to_agent"]
+            slots = meta.setdefault("slots", {})
+            slot = slots.setdefault(agent, {})
+            slot["status"] = status
+            if m["verify_result"]:
+                try: slot["verify"] = json.loads(m["verify_result"])
+                except ValueError: pass
+            if slot.get("worktree_dir"):
+                gi = git_ops.inspect_git(task["project_dir"], slot["worktree_dir"], slot.get("base_commit") or "", slot.get("branch") or "")
+                if gi.get("enabled"):
+                    slot["files_changed"] = len(gi["files"])
+                    slot["additions"] = gi["total_additions"]
+                    slot["deletions"] = gi["total_deletions"]
+            self._save_arena(task["id"], meta)
+            pending = self.db.execute(
+                "SELECT count(*) FROM messages WHERE task_id=? AND kind='arena_work' AND status IN ('queued','running')",
+                (task["id"],),
+            ).fetchone()[0]
+            if pending > 0:
+                running = self.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND status='running'", (task["id"],)).fetchone()[0]
+                self.db.execute("UPDATE tasks SET status=? WHERE id=?", ("running" if running else "queued", task["id"]))
+                return
+            contenders = meta.get("contenders") or []
+            any_done = any((slots.get(c) or {}).get("status") == "done" for c in contenders)
+            if not any_done:
+                self.db.execute("UPDATE tasks SET status='failed',finished_at=? WHERE id=?", (now(), task["id"]))
+                return
+            judge = task["leader"] or contenders[0]
+            mid = uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (mid, task["id"], "hub", judge, self._arena_judge_prompt(task, meta), "queued", len(contenders) + 1, len(contenders), "arena_judge", -1),
+            )
+            self.db.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+            return
+        if kind == "arena_judge":
+            if status != "done":
+                self.db.execute("UPDATE tasks SET status='failed',finished_at=? WHERE id=?", (now(), task["id"]))
+                return
+            contenders = meta.get("contenders") or []
+            match = ARENA_PICK_RE.search("\n".join((output or "").splitlines()[:8]))
+            rec = match.group(1).lower() if match else ""
+            if rec not in contenders:
+                rec = next((c for c in contenders if ((meta.get("slots") or {}).get(c) or {}).get("status") == "done"), contenders[0] if contenders else "")
+            meta["recommended"] = rec
+            self._save_arena(task["id"], meta)
+            self.db.execute("UPDATE tasks SET status='waiting_user',pending_mid=?,pending_kind='arena' WHERE id=?", (m["id"], task["id"]))
+
+    def _arena_step(self, task, m, action: str, content: str, recommend: bool):
+        meta = self._arena_of(task)
+        contenders = meta.get("contenders") or []
+        chosen = meta.get("recommended") if recommend else content.strip().lower()
+        if action == "approve" and not chosen:
+            chosen = meta.get("recommended") or (contenders[0] if contenders else "")
+        if chosen not in contenders:
+            raise ValueError(f"请选择参赛 AI 之一：{', '.join(contenders)}")
+        slot = (meta.get("slots") or {}).get(chosen) or {}
+        merge_note = ""
+        if task["project_dir"] and slot.get("worktree_dir"):
+            res = git_ops.merge_worktree_into_project(task["project_dir"], slot["worktree_dir"], slot.get("branch") or "", f"{task['title']} ({chosen})")
+            self.db.execute("UPDATE tasks SET merge_status='merged',worktree_dir=?,worktree_branch=? WHERE id=?",
+                            (slot["worktree_dir"], slot.get("branch") or "", task["id"]))
+            merge_note = f"（{res['note']}）"
+        meta["winner"] = chosen
+        self._save_arena(task["id"], meta)
+        self.db.execute(
+            "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex, task["id"], "多多哥", "", "竞技场最终采纳", "done", 0, 0, "note", -1, f"已采纳 {chosen} 的方案{merge_note}", now()),
+        )
+        self.db.execute("UPDATE tasks SET status='done',finished_at=? WHERE id=?", (now(), task["id"]))
+
+    # ================================================================ Git inspection, Diff, Rollback, Merge, PR & Line Review
+    def task_git(self, task_id: str, agent: str = "") -> dict:
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task:
+                raise ValueError("任务不存在")
+            if not task["project_dir"]:
+                return {"enabled": False, "reason": "非开发模式任务"}
+            wt_dir, wt_branch, base_sha, m_status = task["worktree_dir"], task["worktree_branch"], task["base_commit"], task["merge_status"]
+            meta = self._arena_of(task) if task["mode"] == "arena" else {}
+        if task["mode"] == "arena":
+            slots = meta.get("slots") or {}
+            pick = agent if agent in slots else (meta.get("winner") or meta.get("recommended") or next(iter(slots), ""))
+            slot = slots.get(pick) or {}
+            info = git_ops.inspect_git(task["project_dir"], slot.get("worktree_dir") or "", slot.get("base_commit") or base_sha, slot.get("branch") or "", m_status if meta.get("winner") == pick else "")
+            info["arena_agent"] = pick
+            info["arena_contenders"] = list(slots.keys())
+            info["arena_winner"] = meta.get("winner") or ""
+            return info
+        return git_ops.inspect_git(task["project_dir"], wt_dir, base_sha, wt_branch, m_status)
+
+    def task_git_action(self, task_id: str, data: dict) -> dict:
+        action = str(data.get("action") or "").strip()
+        agent = str(data.get("agent") or "").strip()
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task or not task["project_dir"]:
+                raise ValueError("该任务未开启开发模式")
+            if task["status"] == "running" and action in ("rollback", "merge"):
+                raise ValueError("AI 正在运行中，请等当前步骤结束或先取消后再操作")
+            meta = self._arena_of(task) if task["mode"] == "arena" else {}
+            if task["mode"] == "arena":
+                slots = meta.get("slots") or {}
+                pick = agent if agent in slots else (meta.get("winner") or meta.get("recommended") or next(iter(slots), ""))
+                slot = slots.get(pick) or {}
+                wt_dir, wt_branch = slot.get("worktree_dir") or "", slot.get("branch") or ""
+            else:
+                pick = ""
+                wt_dir, wt_branch = task["worktree_dir"], task["worktree_branch"]
+            active_dir = wt_dir or task["project_dir"]
+            title = task["title"]
+
+        if action == "rollback":
+            short = git_ops.rollback_to(active_dir, str(data.get("commit") or ""))
+            self._emit_event("refresh", {"task_id": task_id})
+            return {"ok": True, "detail": f"已回滚到快照 {short}"}
+
+        if action == "merge":
+            if not wt_dir:
+                raise ValueError("当前任务直接在项目目录运行，无需合并")
+            res = git_ops.merge_worktree_into_project(task["project_dir"], wt_dir, wt_branch, f"{title}" + (f" ({pick})" if pick else ""))
+            with self.lock:
+                self.db.execute("UPDATE tasks SET merge_status='merged' WHERE id=?", (task_id,))
+                if pick:
+                    meta["winner"] = pick
+                    self._save_arena(task_id, meta)
+            self._emit_event("refresh", {"task_id": task_id})
+            return {"ok": True, **res}
+
+        if action == "pr":
+            if not wt_dir or not wt_branch:
+                raise ValueError("只有开启了 Git 隔离工作区（Worktree）的任务才能一键创建分支 PR")
+            res = git_ops.create_pull_request(wt_dir, wt_branch, str(data.get("title") or title), str(data.get("body") or ""))
+            return {"ok": True, **res}
+
+        if action == "review_lines":
+            comments = data.get("comments") or []
+            summary = str(data.get("summary") or "").strip()
+            if not isinstance(comments, list) or (not comments and not summary):
+                raise ValueError("请先点击代码行添加至少一条批注或填写总体修改意见")
+            lines = ["【代码 Diff 行级审阅修改要求】请严格针对以下位置修改代码并验证："]
+            for idx, c in enumerate(comments[:30], 1):
+                if not isinstance(c, dict): continue
+                p = str(c.get("path") or "")[:200]
+                ln = c.get("line") or "?"
+                code = str(c.get("code") or "").strip()[:200]
+                note = str(c.get("comment") or "").strip()[:1000]
+                if p and note:
+                    lines.append(f"{idx}. `{p}` 第 {ln} 行" + (f"（`{code}`）" if code else "") + f"：\n   修改意见：{note}")
+            if summary:
+                lines.append(f"\n补充说明：{summary[:2000]}")
+            feedback = "\n".join(lines)
+            with self.lock:
+                cur = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if cur["status"] == "waiting_user" and cur["pending_kind"] in ("review", "question"):
+                    pass_to_step = True
+                else:
+                    pass_to_step = False
+            if pass_to_step:
+                self.step_action(task_id, "redo", feedback)
+                return {"ok": True, "mode": "redo", "detail": "已将行级批注发回当前执行者返工"}
+            if cur["mode"] == "leader":
+                r = self.say(task_id, feedback)
+                return {"ok": True, "mode": r.get("mode", "note"), "detail": "已将行级批注发给 Leader 安排修改"}
+            # For finished pipeline / relay dev tasks, queue a targeted fix step directly to the last dev agent!
+            with self.lock:
+                last_m = self.db.execute(
+                    "SELECT * FROM messages WHERE task_id=? AND to_agent!='' ORDER BY rowid DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if last_m and cur["status"] in ("done", "failed", "hop_limit"):
+                    target_agent = pick or last_m["to_agent"]
+                    mid = uuid.uuid4().hex
+                    req = f"Title: {cur['title']}\nGoal: {cur['goal']}\n\n{feedback}"
+                    self.db.execute(
+                        "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index) VALUES(?,?,?,?,?,?,?,?)",
+                        (mid, task_id, "多多哥", target_agent, req[:40000], "queued", (last_m["hop"] or 0) + 1, (last_m["step_index"] or 0) + 1),
+                    )
+                    self.db.execute("UPDATE tasks SET status='queued',finished_at=NULL,merge_status='' WHERE id=?", (task_id,))
+                    self._export_thread(task_id)
+                    self._emit_event("refresh", {"task_id": task_id})
+                    return {"ok": True, "mode": "followup", "detail": f"已派发给 {target_agent} 按行级批注修改"}
+            r = self.say(task_id, feedback)
+            return {"ok": True, "mode": r.get("mode", "note"), "detail": "已记录行级批注，后续步骤会自动带上"}
+
+        raise ValueError("未知的 Git 操作")
+
+    # ================================================================ Pin, Mid-Run Steer, Memory, Schedules & Deliverable Preview
+    def toggle_pin(self, mid: str) -> dict:
+        with self.lock:
+            row = self.db.execute("SELECT id,task_id,pinned FROM messages WHERE id=?", (mid,)).fetchone()
+            if not row:
+                raise ValueError("消息不存在")
+            new_val = 0 if row["pinned"] else 1
+            self.db.execute("UPDATE messages SET pinned=? WHERE id=?", (new_val, mid))
+            task_id = row["task_id"]
+        self._emit_event("refresh", {"task_id": task_id})
+        return {"ok": True, "id": mid, "pinned": bool(new_val)}
+
+    def archive_task(self, task_id: str, archived: bool | None = None) -> dict:
+        with self.lock:
+            row = self.db.execute("SELECT id, status, archived FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise ValueError("对话不存在")
+            new_val = (0 if row["archived"] else 1) if archived is None else (1 if archived else 0)
+            if new_val and row["status"] in ("running", "queued"):
+                raise ValueError("正在运行或排队的对话请先等本轮结束或取消后再归档")
+            self.db.execute("UPDATE tasks SET archived=? WHERE id=?", (new_val, task_id))
+        self._emit_event("refresh", {"task_id": task_id})
+        return {"ok": True, "id": task_id, "archived": bool(new_val)}
+
+    def steer_message(self, mid: str, content: str, reset_files: bool = False) -> dict:
+        content = str(content or "").strip()
+        if not content:
+            raise ValueError("请填写纠偏指令（例如：换个思路 / 不要改某文件）")
+        if len(content) > 10000:
+            raise ValueError("纠偏指令最多 1 万字")
+        with self.lock:
+            m = self.db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+            if not m or m["status"] not in ("running", "queued"):
+                raise ValueError("该步骤当前已不在运行或排队中")
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (m["task_id"],)).fetchone()
+            if not task or task["status"] in ("cancelled", "done"):
+                raise ValueError("该任务已结束")
+            was_running = m["status"] == "running"
+            pid = m["pid"]
+            agent = m["to_agent"]
+            task_id = m["task_id"]
+            self.db.execute(
+                "UPDATE messages SET status='cancelled',finished_at=?,stderr_tail=?,pid=NULL WHERE id=?",
+                (now(), "[hub] 已被中途打断并纠偏", mid),
+            )
+            self._live.pop(mid, None)
+        if was_running and pid:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if was_running:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with self.lock:
+                    if agent not in self.active:
+                        break
+                time.sleep(0.05)
+        did_reset = False
+        if reset_files and task["project_dir"] and task["mode"] != "discuss":
+            active_dir = self._active_dir(task, agent if (m["kind"] or "") == "arena_work" else "")
+            if active_dir:
+                try:
+                    gd = _git(active_dir, "rev-parse", "--absolute-git-dir", timeout=15)
+                    if gd.returncode == 0 and (Path(gd.stdout.strip()) / GIT_MARK).exists():
+                        _git(active_dir, "checkout", "--", ".", timeout=30)
+                        _git(active_dir, "clean", "-fd", timeout=30)
+                        did_reset = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        with self.lock:
+            fresh_task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not fresh_task or fresh_task["status"] == "cancelled":
+                raise ValueError("任务已取消")
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                if fresh_task["mode"] == "discuss":
+                    self.db.execute(
+                        "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,round,speaker,output,finished_at,event_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (uuid.uuid4().hex, task_id, "多多哥", "", content, "done", 0, m["round"], "多多哥", f"✋ 打断纠偏（@{agent}）：{content}", now(), time.time()),
+                    )
+                    self._queue_discuss(task_id, agent, m["round"], m["step_index"], kind=m["kind"] or "")
+                    self.db.execute("UPDATE tasks SET status='queued',finished_at=NULL WHERE id=?", (task_id,))
+                    new_mid = self.db.execute("SELECT id FROM messages WHERE task_id=? ORDER BY rowid DESC LIMIT 1", (task_id,)).fetchone()["id"]
+                else:
+                    reset_tag = "（已还原未提交文件改动）" if did_reset else ""
+                    note_txt = f"✋ 中途打断 {agent} 并纠偏{reset_tag}：{content}"
+                    self.db.execute(
+                        "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (uuid.uuid4().hex, task_id, "多多哥", "", "", "done", 0, m["step_index"] or 0, "note", m["sub_index"], note_txt, now()),
+                    )
+                    notes = json.loads(fresh_task["notes"] or "[]") + [f"对 {agent} 的中途纠偏：{content}"]
+                    self.db.execute("UPDATE tasks SET notes=? WHERE id=?", (json.dumps(notes, ensure_ascii=False), task_id))
+                    base = (m["prompt"] or "").split("\n\n【中途纠偏指令")[0]
+                    new_prompt = f"{base}\n\n【中途纠偏指令（最高优先级：你刚才的执行已被打断，请严格按此最新要求重新执行本步）】\n{content}"
+                    new_mid = uuid.uuid4().hex
+                    self.db.execute(
+                        "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (new_mid, task_id, "多多哥", agent, new_prompt[:40000], "queued", m["hop"], m["step_index"] or 0, m["kind"] or "", m["sub_index"]),
+                    )
+                    self.db.execute("UPDATE tasks SET status='queued',finished_at=NULL,pending_mid=NULL,pending_kind=NULL WHERE id=?", (task_id,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            self._export_thread(task_id)
+        self._emit_event("refresh", {"task_id": task_id})
+        return {"ok": True, "new_mid": new_mid, "did_reset": did_reset}
+
+    def get_project_memory(self, project_dir: str) -> dict:
+        pdir = validate_project_dir(project_dir, self.dev_root, (ROOT, self.root), create=False)
+        if not pdir:
+            raise ValueError("请先选择或填写有效的项目目录")
+        return {"project_dir": pdir, "content": extras.load_project_memory(self.root, pdir)}
+
+    def set_project_memory(self, data: dict) -> dict:
+        pdir = validate_project_dir(data.get("project_dir"), self.dev_root, (ROOT, self.root), create=False)
+        if not pdir:
+            raise ValueError("请先选择或填写有效的项目目录")
+        saved = extras.save_project_memory(self.root, pdir, data.get("content") or "")
+        return {"ok": True, "project_dir": pdir, "content": saved}
+
+    def distill_task_memory(self, task_id: str) -> dict:
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task or not task["project_dir"]:
+                raise ValueError("只有关联了项目目录的任务才能提炼项目记忆")
+            pdir = task["project_dir"]
+            candidates = ([task["leader"]] if task["leader"] else []) + json.loads(task["agents"] or "[]") + list(BRIEF_ORDER)
+            writer = None
+            for cand in candidates:
+                if cand and cand in self.adapters:
+                    st = self.db.execute("SELECT status FROM agents WHERE name=?", (cand,)).fetchone()
+                    if st and st["status"] == "available":
+                        writer = cand
+                        break
+            if not writer:
+                raise ValueError("当前没有空闲可用的 AI 来提炼经验")
+            msgs = self.db.execute(
+                "SELECT from_agent,to_agent,kind,output,verify_result FROM messages WHERE task_id=? AND status='done' ORDER BY rowid",
+                (task_id,),
+            ).fetchall()
+            notes = json.loads(task["notes"] or "[]")
+            existing = extras.load_project_memory(self.root, pdir)
+
+        excerpts = []
+        if notes:
+            excerpts.append("【中途补充/纠偏记录】\n" + "\n".join(f"- {n}" for n in notes[-10:]))
+        for m in msgs[-10:]:
+            vr_note = ""
+            if m["verify_result"]:
+                try:
+                    vr = json.loads(m["verify_result"])
+                    if vr.get("ran") and not vr.get("passed"):
+                        vr_note = f"（门禁曾报错：{(vr.get('output') or '')[-300:]}）"
+                except ValueError:
+                    pass
+            excerpts.append(f"[{m['from_agent']}→{m['to_agent']} {m['kind']}]{vr_note}：{(m['output'] or '')[:700]}")
+
+        req_prompt = (
+            "你是资深工程效能总结官。请根据下面这次项目任务的执行与返工记录，把值得**以后每次在这个项目干活都遵守的硬规矩、目录结构约定、命令用法或踩坑红线**"
+            "提炼并合并进【现有项目记忆】里。\n"
+            "严格要求：\n"
+            "1. 只保留跨任务长期有用的客观规范与防坑提示（例如测试运行方式、编码边界、架构入口、禁止事项）；一次性具体业务细节不要写。\n"
+            "2. 与现有记忆去重合并，分点列出（Markdown 列表），总长控制在 600 字以内，精炼直接。\n"
+            "3. 不要调用任何工具，不要解释，直接输出更新后的完整项目记忆正文。\n\n"
+            f"【现有项目记忆】\n{existing or '（暂无）'}\n\n"
+            f"【本次任务：{task['title']}】\n" + "\n".join(excerpts)
+        )
+        res = self.adapters[writer].run(self._owner(req_prompt), self.root / "runs" / task_id / "distill", timeout=180)
+        text = (res.output or "").strip()
+        if res.status != "done" or not text:
+            raise ValueError(f"提炼失败（{writer}: {res.status}）")
+        saved = extras.save_project_memory(self.root, pdir, text[:4000])
+        return {"ok": True, "project_dir": pdir, "content": saved, "writer": writer}
+
+    def search_tasks(self, query: str) -> dict:
+        q = str(query or "").strip()[:120]
+        if not q:
+            return {"matches": {}}
+        esc_q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pat = f"%{esc_q}%"
+        low = q.lower()
+        matches: dict[str, str] = {}
+        with self.lock:
+            for r in self.db.execute(
+                "SELECT id, title, goal, notes FROM tasks WHERE title LIKE ? ESCAPE '\\' OR goal LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 80",
+                (pat, pat, pat),
+            ):
+                hay = f"{r['title']} · {r['goal']} · {r['notes']}"
+                pos = hay.lower().find(low)
+                if pos >= 0 and low not in r["title"].lower():
+                    st = max(0, pos - 16)
+                    matches[r["id"]] = hay[st:st + 76].replace("\n", " ")
+                else:
+                    matches[r["id"]] = ""
+            for r in self.db.execute(
+                "SELECT task_id, speaker, to_agent, output FROM messages WHERE output LIKE ? ESCAPE '\\' ORDER BY rowid DESC LIMIT 150",
+                (pat,),
+            ):
+                tid = r["task_id"]
+                if tid in matches and matches[tid]:
+                    continue
+                out = r["output"] or ""
+                pos = out.lower().find(low)
+                st = max(0, pos - 18) if pos >= 0 else 0
+                who = r["speaker"] or r["to_agent"] or "内容"
+                matches[tid] = f"{who}：{out[st:st + 72].replace(chr(10), ' ')}"
+        return {"matches": matches}
+
+    def _format_schedule(self, row) -> dict:
+        d = dict(row)
+        d["agents"] = json.loads(d["agents"] or "[]")
+        d["enabled"] = bool(d["enabled"])
+        d["use_worktree"] = bool(d["use_worktree"])
+        d["spec_label"] = extras.describe_schedule(d["spec"])
+        return d
+
+    def list_schedules(self) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
+            return [self._format_schedule(r) for r in rows]
+
+    def create_schedule(self, data: dict) -> dict:
+        title = str(data.get("title") or "").strip()
+        goal = str(data.get("goal") or "").strip()
+        agents = data.get("agents") or []
+        mode = str(data.get("mode") or "pipeline").strip()
+        leader = str(data.get("leader") or "").strip()
+        if not title or len(title) > 200 or not goal or len(goal) > 20000:
+            raise ValueError("请先填写任务标题与目标说明")
+        if mode not in ("pipeline", "relay", "leader", "arena") or not isinstance(agents, list) or not agents or len(set(agents)) != len(agents):
+            raise ValueError("定时任务仅支持任务模式（流水线 / 自由接力 / Leader / 竞技场），且需选择不重复的 AI")
+        if mode == "arena" and len(agents) < 2:
+            raise ValueError("竞技场模式请至少选 2 位参赛 AI")
+        if mode == "leader" and not leader:
+            raise ValueError("Leader 模式请先选择一位负责人")
+        if mode not in ("leader", "arena"):
+            leader = ""
+        elif mode == "arena" and not leader:
+            leader = agents[0]
+        pdir = validate_project_dir(data.get("project_dir"), self.dev_root, (ROOT, self.root), create=False)
+        verify_cmd = str(data.get("verify_cmd") or "").strip()
+        if verify_cmd and not pdir:
+            raise ValueError("只有填写了项目目录才能配置自动验收命令")
+        spec = extras.validate_schedule_spec(data.get("spec") or "")
+        next_ts = extras.compute_next_run(spec)
+        sid = uuid.uuid4().hex[:16]
+        with self.lock:
+            for a in agents + ([leader] if leader and leader not in agents else []):
+                if a not in self.adapters:
+                    raise ValueError(f"未知的 AI 成员：{a}")
+            self.db.execute(
+                "INSERT INTO schedules(id,title,goal,agents,mode,leader,project_dir,use_worktree,verify_cmd,spec,enabled,next_run_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, title, goal, json.dumps(agents), mode, leader, pdir, 1 if data.get("use_worktree") else 0, verify_cmd, spec, 1, next_ts, now()),
+            )
+            row = self.db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+            out = self._format_schedule(row)
+        self._emit_event("refresh", {"schedule_id": sid})
+        return out
+
+    def toggle_schedule(self, sid: str, enabled: bool | None = None) -> dict:
+        with self.lock:
+            row = self.db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+            if not row:
+                raise ValueError("定时任务不存在")
+            new_en = (0 if row["enabled"] else 1) if enabled is None else (1 if enabled else 0)
+            next_ts = extras.compute_next_run(row["spec"]) if new_en else row["next_run_at"]
+            self.db.execute("UPDATE schedules SET enabled=?,next_run_at=? WHERE id=?", (new_en, next_ts, sid))
+            updated = self.db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+            out = self._format_schedule(updated)
+        self._emit_event("refresh", {"schedule_id": sid})
+        return out
+
+    def delete_schedule(self, sid: str) -> dict:
+        with self.lock:
+            self.db.execute("DELETE FROM schedules WHERE id=?", (sid,))
+        self._emit_event("refresh", {"schedule_id": sid})
+        return {"ok": True}
+
+    def _spawn_scheduled_task(self, row) -> str:
+        agents = json.loads(row["agents"] or "[]")
+        stamp = datetime.now().astimezone().strftime("%m-%d %H:%M")
+        t_title = f"{row['title'][:170]} · {stamp}"
+        tid = self.create_task(
+            t_title,
+            row["goal"],
+            agents,
+            row["mode"],
+            initiator="定时自动",
+            project_dir=row["project_dir"] or None,
+            leader=row["leader"] or None,
+            use_worktree=bool(row["use_worktree"]),
+            verify_cmd=row["verify_cmd"] or "",
+        )
+        with self.lock:
+            self.db.execute("UPDATE schedules SET last_run_at=?,last_task_id=? WHERE id=?", (now(), tid, row["id"]))
+        return tid
+
+    def run_schedule_now(self, sid: str) -> dict:
+        with self.lock:
+            row = self.db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+            if not row:
+                raise ValueError("定时任务不存在")
+        tid = self._spawn_scheduled_task(row)
+        self._emit_event("refresh", {"task_id": tid})
+        return {"ok": True, "task_id": tid}
+
+    def _check_schedules(self):
+        now_ts = time.time()
+        with self.lock:
+            due = self.db.execute("SELECT * FROM schedules WHERE enabled=1 AND next_run_at<=?", (now_ts,)).fetchall()
+            for row in due:
+                nxt = extras.compute_next_run(row["spec"], now_ts)
+                self.db.execute("UPDATE schedules SET next_run_at=? WHERE id=?", (nxt, row["id"]))
+        for row in due:
+            try:
+                self._spawn_scheduled_task(row)
+            except Exception as exc:
+                logging.warning("Scheduled task %s skipped: %s", row["id"], exc)
+
+    def _resolve_task_workspace(self, task_id: str, agent: str = "") -> tuple[str, str, list[str], set[str]]:
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task:
+                raise ValueError("任务不存在")
+            if not task["project_dir"]:
+                return "", "", [], set()
+            meta = self._arena_of(task) if task["mode"] == "arena" else {}
+            wt_dir, wt_branch, base_sha = task["worktree_dir"], task["worktree_branch"], task["base_commit"]
+            pdir = task["project_dir"]
+            mode = task["mode"]
+        if mode == "arena":
+            slots = meta.get("slots") or {}
+            pick = agent if agent in slots else (meta.get("winner") or meta.get("recommended") or next(iter(slots), ""))
+            slot = slots.get(pick) or {}
+            wdir = slot.get("worktree_dir") or pdir
+            gi = git_ops.inspect_git(pdir, slot.get("worktree_dir") or "", slot.get("base_commit") or base_sha, slot.get("branch") or "")
+            changed = {f["path"] for f in (gi.get("files") or [])} if gi.get("enabled") else set()
+            return wdir, pick, list(slots.keys()), changed
+        wdir = wt_dir or pdir
+        gi = git_ops.inspect_git(pdir, wt_dir, base_sha, wt_branch)
+        changed = {f["path"] for f in (gi.get("files") or [])} if gi.get("enabled") else set()
+        return wdir, "", [], changed
+
+    def task_files(self, task_id: str, agent: str = "") -> dict:
+        wdir, pick, contenders, changed = self._resolve_task_workspace(task_id, agent)
+        if not wdir:
+            return {"enabled": False, "files": [], "arena_agent": "", "arena_contenders": []}
+        return {
+            "enabled": True,
+            "workspace": wdir,
+            "files": extras.list_workspace_files(wdir, changed_paths=changed),
+            "arena_agent": pick,
+            "arena_contenders": contenders,
+        }
+
+    def task_file_preview(self, task_id: str, rel_path: str, agent: str = "") -> dict:
+        wdir, *_ = self._resolve_task_workspace(task_id, agent)
+        if not wdir:
+            raise ValueError("该任务未关联项目目录")
+        return extras.read_workspace_preview(wdir, rel_path)
+
+    def task_file_raw(self, task_id: str, rel_path: str, agent: str = "") -> Path:
+        wdir, *_ = self._resolve_task_workspace(task_id, agent)
+        if not wdir:
+            raise ValueError("该任务未关联项目目录")
+        return extras.resolve_safe_file(wdir, rel_path)
+
+    def import_github(self, data: dict) -> dict:
+        ref = str(data.get("ref") or "").strip()
+        pdir = str(data.get("project_dir") or "").strip()
+        return git_ops.import_github_ref(ref, self.dev_root, pdir)
+
+    def export_markdown(self, task_id: str) -> tuple[str, bytes]:
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task:
+                raise ValueError("任务不存在")
+            order = "CASE WHEN event_at IS NULL THEN 1 ELSE 0 END,event_at,rowid" if task["mode"] == "discuss" else "rowid"
+            msgs = self.db.execute(f"SELECT * FROM messages WHERE task_id=? ORDER BY {order}", (task_id,)).fetchall()
+        lines = [
+            f"# {task['title']}",
+            "",
+            f"- **ID**: `{task['id']}`",
+            f"- **模式**: `{task['mode']}`" + (f"（负责人/裁判：{task['leader']}）" if task["leader"] else ""),
+            f"- **状态**: `{task['status']}`",
+            f"- **创建时间**: {task['created_at']}",
+        ]
+        if task["project_dir"]:
+            lines.append(f"- **项目目录**: `{task['project_dir']}`" + (f"（隔离分支 `{task['worktree_branch']}`）" if task["worktree_branch"] else ""))
+        if task["verify_cmd"]:
+            lines.append(f"- **自动门禁**: `{task['verify_cmd']}`")
+        lines += ["", "## 目标 / 议题", "", task["goal"], ""]
+        plan = self._plan_of(task)
+        if plan:
+            lines += ["## 子任务计划", "", self._plan_lines(plan), ""]
+        lines.append("## 对话与执行全记录")
+        lines.append("")
+        for m in msgs:
+            who = m["speaker"] if task["mode"] == "discuss" else f"{m['from_agent']} → {m['to_agent']}"
+            head = f"### 第 {m['round']} 轮 · {who}（{m['status']}）" if task["mode"] == "discuss" else (
+                f"### {who}" + (f" · {m['kind']}" if m["kind"] else f" · hop {m['hop']}") + f"（{m['status']}，{(m['duration'] or 0):.1f}s）"
+            )
+            lines.append(head)
+            if m["tools_json"] and m["tools_json"] != "[]":
+                try:
+                    tls = json.loads(m["tools_json"])
+                    if tls:
+                        lines.append("- **工具轨迹**: " + " → ".join(f"`{x}`" for x in tls))
+                except ValueError:
+                    pass
+            if m["usage_json"]:
+                try:
+                    u = json.loads(m["usage_json"])
+                    if u:
+                        lines.append(f"- **Token 用量**: 输入 {u.get('input_tokens', 0)} / 输出 {u.get('output_tokens', 0)}")
+                except ValueError:
+                    pass
+            if m["verify_result"]:
+                try:
+                    vr = json.loads(m["verify_result"])
+                    if vr.get("ran"):
+                        lines.append(f"- **自动门禁 (`{vr.get('command')}`)**: {'✅ 通过' if vr.get('passed') else '❌ 失败'} (exit {vr.get('exit_code')})")
+                except ValueError:
+                    pass
+            lines += ["", m["output"] or "（无输出）", ""]
+        fname = safe_filename(task["title"], task_id[:12]) + ".md"
+        return fname, "\n".join(lines).encode("utf-8")
+
     def _advance_discuss(self, task, message, status):
         task_id, name = task["id"], message["to_agent"]
         agents = json.loads(task["agents"])
@@ -1524,6 +2569,11 @@ class Hub:
             return
         if len(removed) == len(agents):
             self.db.execute("UPDATE tasks SET status='done',finished_at=? WHERE id=?", (now(), task_id))
+            return
+        if (message["kind"] or "") == "direct":
+            still = self.db.execute("SELECT 1 FROM messages WHERE task_id=? AND status IN ('queued','running') LIMIT 1", (task_id,)).fetchone()
+            if not still:
+                self.db.execute("UPDATE tasks SET status='waiting_user',round=? WHERE id=?", (message["round"], task_id))
             return
         index = message["step_index"] + 1
         round_no = message["round"]
@@ -1641,14 +2691,40 @@ class Hub:
         with self.lock:
             agents = [dict(x) for x in self.db.execute("SELECT * FROM agents ORDER BY name")]
             agents = [a for a in agents if a["name"] in self.adapters]
+            stat_rows = {
+                r["to_agent"]: dict(r)
+                for r in self.db.execute(
+                    "SELECT to_agent, count(*) AS calls, sum(CASE WHEN status='done' THEN 1 ELSE 0 END) AS ok, "
+                    "avg(duration) AS avg_s FROM messages WHERE to_agent!='' AND status IN ('done','failed','timeout','needs_login') GROUP BY to_agent"
+                )
+            }
+            tok_totals: dict[str, int] = {}
+            for r in self.db.execute("SELECT to_agent, usage_json FROM messages WHERE usage_json!='' AND to_agent!=''"):
+                try:
+                    u = json.loads(r["usage_json"])
+                    tok_totals[r["to_agent"]] = tok_totals.get(r["to_agent"], 0) + int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
+                except ValueError:
+                    pass
             for a in agents:
                 if a["name"] in self.active and a["status"] == "available": a["status"] = "busy"
                 spec = self.custom.get(a["name"])
                 a["label"] = spec["label"] if spec else {"gemini": "Antigravity"}.get(a["name"], a["name"])
                 a["custom"] = bool(spec)
                 a["vision"] = self._vision(a["name"])
+                a["persona"] = self._persona_of(a["name"])
                 if spec: a["kind"] = spec["type"]
-            tasks = [dict(x) for x in self.db.execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 100")]
+                sr = stat_rows.get(a["name"]) or {}
+                calls = int(sr.get("calls") or 0)
+                ok_cnt = int(sr.get("ok") or 0)
+                a["stats"] = {
+                    "calls": calls,
+                    "pass_rate": round(ok_cnt * 100 / calls) if calls else None,
+                    "avg_s": round(float(sr["avg_s"]), 1) if sr.get("avg_s") is not None else None,
+                    "tokens": tok_totals.get(a["name"], 0),
+                }
+            active_tasks = [dict(x) for x in self.db.execute("SELECT * FROM tasks WHERE archived=0 ORDER BY created_at DESC LIMIT 120")]
+            archived_tasks = [dict(x) for x in self.db.execute("SELECT * FROM tasks WHERE archived=1 ORDER BY created_at DESC LIMIT 80")]
+            tasks = active_tasks + archived_tasks
             task_row = self.db.execute("SELECT mode FROM tasks WHERE id=?", (task_id,)).fetchone() if task_id else None
             order = "CASE WHEN event_at IS NULL THEN 1 ELSE 0 END,event_at,rowid" if task_row and task_row["mode"] == "discuss" else "rowid"
             messages = [dict(x) for x in self.db.execute(f"SELECT * FROM messages WHERE task_id=? ORDER BY {order}", (task_id,))] if task_id else []
@@ -1667,11 +2743,15 @@ class Hub:
             else: file_labels = {}
             heartbeat = self.db.execute("SELECT value FROM meta WHERE key='heartbeat'").fetchone()[0]
             queue = self.db.execute("SELECT count(*) FROM messages WHERE status='queued'").fetchone()[0]
+            live = [v for v in self._live.values() if not task_id or v.get("task_id") == task_id]
             return {"agents": agents, "tasks": tasks, "messages": messages, "heartbeat": heartbeat, "queue": queue, "file_labels": file_labels,
+                    "live": live, "schedules": self.list_schedules(), "personas": dict(self.settings.get("personas") or {}),
                     "owner_name": self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]}
 
     def close(self):
         self.stop_event.set()
+        with self._event_cond:
+            self._event_cond.notify_all()
         if self.thread: self.thread.join(timeout=3)
         with self.lock:
             for row in self.db.execute("SELECT pid FROM messages WHERE status='running' AND pid IS NOT NULL"):
@@ -1684,26 +2764,108 @@ class Hub:
 
 class Handler(BaseHTTPRequestHandler):
     hub: Hub
-    def _send(self, code, data, content_type="application/json"):
+    remote_token: str | None = None
+
+    def _send(self, code, data, content_type="application/json", extra_headers: dict | None = None):
         body = json.dumps(data, ensure_ascii=False).encode() if content_type == "application/json" else data
         self.send_response(code)
         self.send_header("Content-Type", content_type + ("; charset=utf-8" if content_type.startswith("text/") else ""))
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _host_ok(self):
+    def _is_local(self) -> bool:
         host = self.headers.get("Host", "")
         port = self.server.server_port
         return self.client_address[0] in ("127.0.0.1", "::1") and host in (f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost")
 
+    def _token_ok(self) -> bool:
+        tok = self.remote_token
+        if not tok:
+            return False
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), tok):
+            return True
+        raw_cookie = self.headers.get("Cookie", "")
+        if raw_cookie:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                if "ath_token" in jar and hmac.compare_digest(jar["ath_token"].value, tok):
+                    return True
+            except Exception:
+                pass
+        q_tok = parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        return bool(q_tok and hmac.compare_digest(q_tok, tok))
+
+    def _host_ok(self):
+        if self._is_local():
+            return True
+        return self._token_ok()
+
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        if origin in (f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"):
+            return True
+        if self.remote_token and self._token_ok():
+            host = self.headers.get("Host", "")
+            return urlparse(origin).netloc == host
+        return False
+
+    def _serve_sse(self):
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        with self.hub._event_cond:
+            cursor = self.hub._event_seq
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while not self.hub.stop_event.is_set():
+                batch = []
+                with self.hub._event_cond:
+                    if not self.hub._event_buf or self.hub._event_buf[-1][0] <= cursor:
+                        self.hub._event_cond.wait(timeout=15.0)
+                    batch = [(seq, kind, payload) for seq, kind, payload in self.hub._event_buf if seq > cursor]
+                    if batch:
+                        cursor = batch[-1][0]
+                if self.hub.stop_event.is_set():
+                    break
+                if not batch:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                for seq, kind, payload in batch:
+                    msg = f"id: {seq}\nevent: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    self.wfile.write(msg.encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def do_GET(self):
         if not self._host_ok(): return self._send(403, {"error": "Local host only"})
         parsed = urlparse(self.path)
+        if parsed.path == "/" and self.remote_token:
+            q_tok = parse_qs(parsed.query).get("token", [""])[0]
+            if q_tok and hmac.compare_digest(q_tok, self.remote_token):
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie", f"ath_token={self.remote_token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000")
+                self.end_headers()
+                return
         if parsed.path == "/":
             return self._send(200, (ROOT / "static" / "index.html").read_bytes(), "text/html")
+        if parsed.path == "/api/events":
+            return self._serve_sse()
         if parsed.path == "/api/state":
             return self._send(200, self.hub.snapshot())
         if parsed.path.startswith("/api/attachments/"):
@@ -1728,14 +2890,61 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/dirs":
             try: return self._send(200, self.hub.list_dirs(parse_qs(parsed.query).get("path", [""])[0]))
             except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
+        if parsed.path == "/api/memory":
+            try: return self._send(200, self.hub.get_project_memory(parse_qs(parsed.query).get("project_dir", [""])[0]))
+            except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
+        if parsed.path == "/api/schedules":
+            return self._send(200, {"schedules": self.hub.list_schedules()})
+        if parsed.path == "/api/search":
+            return self._send(200, self.hub.search_tasks(parse_qs(parsed.query).get("q", [""])[0]))
+        if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/files"):
+            tid = parsed.path.split("/")[3]
+            ag = parse_qs(parsed.query).get("agent", [""])[0]
+            try: return self._send(200, self.hub.task_files(tid, ag))
+            except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
+        if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/file"):
+            tid = parsed.path.split("/")[3]
+            qs = parse_qs(parsed.query)
+            rel_p = qs.get("path", [""])[0]
+            ag = qs.get("agent", [""])[0]
+            is_raw = qs.get("raw", [""])[0] == "1"
+            is_dl = qs.get("download", [""])[0] == "1"
+            try:
+                if is_raw or is_dl:
+                    fp = self.hub.task_file_raw(tid, rel_p, ag)
+                    ext = fp.suffix.lower().lstrip(".")
+                    mime = IMAGE_TYPES.get("jpeg" if ext == "jpg" else ext) or ("image/svg+xml" if ext == "svg" else FILE_TYPES.get(ext, "application/octet-stream"))
+                    extra = {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(fp.name)} if is_dl else None
+                    return self._send(200, fp.read_bytes(), mime, extra_headers=extra)
+                return self._send(200, self.hub.task_file_preview(tid, rel_p, ag))
+            except ValueError as exc:
+                return self._send(400, {"error": str(exc)[:200]})
+        if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/export"):
+            tid = parsed.path.split("/")[3]
+            try:
+                fname, body = self.hub.export_markdown(tid)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(fname))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            except ValueError as exc:
+                return self._send(404, {"error": str(exc)[:200]})
+        if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/git"):
+            tid = parsed.path.split("/")[3]
+            ag = parse_qs(parsed.query).get("agent", [""])[0]
+            try: return self._send(200, self.hub.task_git(tid, ag))
+            except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
         if parsed.path.startswith("/api/tasks/"):
             return self._send(200, self.hub.snapshot(parsed.path.rsplit("/", 1)[-1]))
         self._send(404, {"error": "Not found"})
 
     def do_POST(self):
         if not self._host_ok(): return self._send(403, {"error": "Local host only"})
-        origin = self.headers.get("Origin")
-        if origin and origin not in (f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"):
+        if not self._origin_ok():
             return self._send(403, {"error": "Invalid origin"})
         parsed = urlparse(self.path)
         if parsed.path == "/api/uploads":
@@ -1758,9 +2967,29 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(n))
             path = urlparse(self.path).path
             if path == "/api/tasks":
-                result = {"id": self.hub.create_task(data["title"], data["goal"], data["agents"], data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"))}
+                result = {"id": self.hub.create_task(data["title"], data["goal"], data["agents"], data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "")}
+            elif path.startswith("/api/tasks/") and path.endswith("/git"):
+                result = self.hub.task_git_action(path.split("/")[3], data)
             elif path.endswith("/reply"):
-                result = {"id": self.hub.discuss_reply(path.split("/")[3], data["content"], data.get("attachments"))}
+                result = {"id": self.hub.discuss_reply(path.split("/")[3], data["content"], data.get("attachments"), data.get("target_agent") or "")}
+            elif path.startswith("/api/messages/") and path.endswith("/pin"):
+                result = self.hub.toggle_pin(path.split("/")[3])
+            elif path.startswith("/api/messages/") and path.endswith("/steer"):
+                result = self.hub.steer_message(path.split("/")[3], data.get("content") or "", data.get("reset_files") is True)
+            elif path == "/api/memory":
+                result = self.hub.set_project_memory(data)
+            elif path.startswith("/api/tasks/") and path.endswith("/distill_memory"):
+                result = self.hub.distill_task_memory(path.split("/")[3])
+            elif path.startswith("/api/tasks/") and path.endswith("/archive"):
+                result = self.hub.archive_task(path.split("/")[3], data.get("archived") if "archived" in data else None)
+            elif path == "/api/schedules":
+                result = self.hub.create_schedule(data)
+            elif path.startswith("/api/schedules/") and path.endswith("/toggle"):
+                result = self.hub.toggle_schedule(path.split("/")[3], data.get("enabled") if "enabled" in data else None)
+            elif path.startswith("/api/schedules/") and path.endswith("/run"):
+                result = self.hub.run_schedule_now(path.split("/")[3])
+            elif path.startswith("/api/schedules/") and path.endswith("/delete"):
+                result = self.hub.delete_schedule(path.split("/")[3])
             elif path.endswith("/resume"):
                 result = {"id": self.hub.resume_discussion(path.split("/")[3])}
             elif path.endswith("/step"):
@@ -1769,8 +2998,12 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.hub.task_brief(path.split("/")[3])
             elif path.endswith("/continue"):
                 result = {"id": self.hub.continue_discussion(path.split("/")[3])}
+            elif path == "/api/github/import":
+                result = self.hub.import_github(data)
             elif path == "/api/settings":
                 result = self.hub.update_settings(data)
+            elif path == "/api/settings/webhook/test":
+                result = self.hub.test_webhook(data)
             elif path == "/api/agents/custom":
                 result = self.hub.save_custom_agent(data)
             elif path == "/api/agents/models":
@@ -1827,9 +3060,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": str(exc)[:200]})
 
     def log_message(self, fmt, *args):
-        if self.command == "GET" and urlparse(self.path).path == "/api/state" and len(args) > 1 and args[1] == "200":
+        if self.command == "GET" and urlparse(self.path).path in ("/api/state", "/api/events") and len(args) > 1 and args[1] == "200":
             return
         logging.info("HTTP %s %s", self.address_string(), fmt % args)
+
+
+def _lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
 
 
 def main():
@@ -1837,9 +3079,20 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--remote", action="store_true", help="Allow authenticated LAN/Tailscale mobile access with a random token")
+    parser.add_argument("--remote-token", default="", help="Explicit access token for --remote mode")
     parser.add_argument("--fake-agents", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.host != "127.0.0.1": parser.error("Only 127.0.0.1 is allowed")
+    if args.remote:
+        bind_host = "0.0.0.0" if args.host == "127.0.0.1" else args.host
+        token = args.remote_token.strip() or secrets.token_urlsafe(24)
+        if len(token) < 16:
+            parser.error("--remote-token must be at least 16 characters")
+        Handler.remote_token = token
+    else:
+        if args.host != "127.0.0.1": parser.error("Only 127.0.0.1 is allowed (pass --remote to enable token-protected LAN/Tailscale access)")
+        bind_host = "127.0.0.1"
+        Handler.remote_token = None
     if args.fake_agents and os.environ.get("HUB_TEST_MODE") != "1": parser.error("Fake agents require HUB_TEST_MODE=1")
     log_dir = args.root / "logs"; log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(log_dir / "hub.log", maxBytes=2_000_000, backupCount=3)],
@@ -1852,11 +3105,16 @@ def main():
     try:
         hub = Hub(args.root, adapters=adapters)
         Handler.hub = hub
-        server = ThreadingHTTPServer((args.host, args.port), Handler)
+        server = ThreadingHTTPServer((bind_host, args.port), Handler)
+        if args.remote:
+            ip = _lan_ip()
+            print(f"\n[Agent Team Hub] 手机/远程审批已开启（Token 鉴权）：\n  http://{ip}:{args.port}/?token={Handler.remote_token}\n", flush=True)
     except Exception:
         logging.exception("Service startup failed")
         raise
     def stop_server(signum, frame):
+        hub.stop_event.set()
+        with hub._event_cond: hub._event_cond.notify_all()
         threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop_server)
     signal.signal(signal.SIGINT, stop_server)

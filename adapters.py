@@ -47,6 +47,143 @@ class Result:
     duration: float
     retryable: bool = False
     disable_agent: bool = False
+    session_id: str = ""
+    usage: dict | None = None
+    tools: list[str] | None = None
+
+
+def _short_target(inp: dict) -> str:
+    for k in ("file_path", "path", "pattern", "command", "cmd"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            s = v.strip().splitlines()[0]
+            return Path(s).name if ("/" in s and k in ("file_path", "path")) else s[:48]
+    return ""
+
+
+def parse_cli_jsonl(agent_name: str, raw: bytes) -> dict:
+    """Parse Claude (--output-format stream-json) or Codex (--json) JSONL output into live text, tool activity, session & usage."""
+    text_str = raw.decode("utf-8", "replace")
+    lines = text_str.splitlines()
+    # Only consider complete newline-terminated lines while streaming unless already complete
+    if text_str and not text_str.endswith("\n") and len(lines) > 1:
+        complete_lines = lines[:-1]
+    else:
+        complete_lines = lines
+
+    parsed_any = False
+    session_id = ""
+    usage: dict = {}
+    tools: list[str] = []
+    activity = ""
+    partial_deltas: list[str] = []
+    assistant_blocks: list[str] = []
+    codex_msgs: dict[str, str] = {}
+    final_result = None
+
+    for line in complete_lines:
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        parsed_any = True
+
+        if agent_name == "claude":
+            if isinstance(ev.get("session_id"), str) and ev["session_id"]:
+                session_id = ev["session_id"]
+            etype = ev.get("type")
+            if etype == "stream_event":
+                inner = ev.get("event") or {}
+                if inner.get("type") == "content_block_delta":
+                    delta = inner.get("delta") or {}
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        partial_deltas.append(str(delta["text"]))
+                        activity = f"正在实时生成（{sum(len(x) for x in partial_deltas)} 字）…"
+                    elif delta.get("type") == "thinking_delta":
+                        activity = "💭 正在深度思考…"
+            elif etype == "assistant":
+                msg = ev.get("message") or {}
+                for blk in msg.get("content") or []:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "text" and blk.get("text"):
+                        assistant_blocks.append(str(blk["text"]))
+                    elif btype == "thinking":
+                        activity = "💭 正在深度思考…"
+                    elif btype == "tool_use":
+                        tname = str(blk.get("name") or "Tool")
+                        tgt = _short_target(blk.get("input") or {})
+                        badge = f"{tname} {tgt}".strip()[:56]
+                        if badge not in tools:
+                            tools.append(badge)
+                        icons = {"Read": "📖 读取", "Edit": "✍️ 修改", "Write": "📝 写入", "Bash": "💻 执行", "Grep": "🔎 搜索", "Glob": "📂 查找"}
+                        activity = f"{icons.get(tname, '🔧 调用 ' + tname)} {tgt}".strip()
+            elif etype == "result":
+                if isinstance(ev.get("result"), str):
+                    final_result = ev["result"]
+                u = ev.get("usage") or {}
+                if isinstance(u, dict):
+                    inp = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+                    out = int(u.get("output_tokens") or 0)
+                    if inp: usage["input_tokens"] = inp
+                    if out: usage["output_tokens"] = out
+                if isinstance(ev.get("total_cost_usd"), (int, float)) and ev["total_cost_usd"] > 0:
+                    usage["cost_usd"] = round(float(ev["total_cost_usd"]), 4)
+        elif agent_name == "codex":
+            etype = ev.get("type")
+            if etype == "thread.started" and isinstance(ev.get("thread_id"), str):
+                session_id = ev["thread_id"]
+            elif etype in ("item.started", "item.updated", "item.completed"):
+                item = ev.get("item") or {}
+                itype = item.get("type")
+                if itype == "command_execution":
+                    cmd = str(item.get("command") or "").strip().splitlines()[:1]
+                    short_c = (cmd[0][:44] if cmd else "")
+                    badge = f"Bash {short_c}".strip()
+                    if badge not in tools:
+                        tools.append(badge)
+                    activity = f"💻 执行 {short_c}".strip()
+                elif itype == "file_change":
+                    changes = item.get("changes") or []
+                    paths = [Path(str(c.get("path") or "")).name for c in changes if isinstance(c, dict) and c.get("path")]
+                    label = ", ".join(paths[:2])
+                    badge = f"Edit {label}".strip()
+                    if badge not in tools:
+                        tools.append(badge)
+                    activity = f"✍️ 修改 {label}".strip()
+                elif itype == "reasoning":
+                    activity = "💭 正在思考推理…"
+                elif itype == "agent_message" and isinstance(item.get("text"), str):
+                    key_id = str(item.get("id") or len(codex_msgs))
+                    codex_msgs[key_id] = item["text"]
+                    activity = f"正在输出回复（{len(item['text'])} 字）…"
+            elif etype == "turn.completed":
+                u = ev.get("usage") or {}
+                if isinstance(u, dict):
+                    if u.get("input_tokens"): usage["input_tokens"] = int(u["input_tokens"])
+                    if u.get("output_tokens"): usage["output_tokens"] = int(u["output_tokens"])
+
+    if not parsed_any:
+        return {"parsed": False, "text": text_str, "activity": "", "session_id": "", "usage": {}, "tools": []}
+
+    if agent_name == "claude":
+        text = final_result if final_result is not None else ("".join(partial_deltas) or "\n\n".join(assistant_blocks))
+    else:
+        text = "\n\n".join(v for v in codex_msgs.values() if v.strip())
+    return {
+        "parsed": True,
+        "text": text,
+        "activity": activity,
+        "session_id": session_id,
+        "usage": usage,
+        "tools": tools[:30],
+    }
 
 
 class Adapter:
@@ -143,21 +280,63 @@ class Adapter:
         return [arg for name in servers if re.fullmatch(r"[A-Za-z0-9_-]+", name)
                 for arg in ("-c", f"mcp_servers.{name}.enabled=false")]
 
+    def _stream_cli_argv(self, base_argv: list[str], project_dir: Path | None, session_id: str = "") -> tuple[list[str], bool]:
+        """Upgrade real claude/codex invocations to structured JSONL streaming + optional session resume."""
+        if not self.command:
+            return base_argv, False
+        exe_name = Path(self.command[0]).name.lower()
+        if exe_name == "claude" and self.name == "claude":
+            args = [a for a in base_argv if not (project_dir is not None and a == "--no-session-persistence")]
+            if project_dir is not None and session_id:
+                args += ["--resume", session_id]
+            args += ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+            return args, True
+        if exe_name == "codex" and self.name == "codex":
+            prompt_arg = base_argv[-1]
+            if project_dir is not None and session_id:
+                return [
+                    self.command[0], "exec", "resume", *self._codex_mcp_overrides(),
+                    "-c", "sandbox_workspace_write.network_access=true",
+                    "--skip-git-repo-check", "--json", session_id, prompt_arg,
+                ], True
+            args = [a for a in base_argv[:-1] if not (project_dir is not None and a == "--ephemeral")]
+            args += ["--json", prompt_arg]
+            return args, True
+        return base_argv, False
+
     def run(self, prompt: str, workdir: Path, timeout: int | None = None, pid_callback=None, images: list[Path] | None = None,
-            project_dir: Path | None = None) -> Result:
+            project_dir: Path | None = None, stream_callback=None, stream_file: Path | None = None,
+            session_id: str = "") -> Result:
         if self.command is None:
             return Result("failed", "", "Manual agent has no CLI", 0)
         workdir.mkdir(parents=True, exist_ok=True)
         if self.name not in DEV_AGENTS: project_dir = None
         cwd = Path(project_dir) if project_dir is not None else workdir
         if project_dir is not None: cwd.mkdir(parents=True, exist_ok=True)
+        base_argv = self.argv(prompt, workdir, images, project_dir) if project_dir is not None else self.argv(prompt, workdir, images)
+        use_jsonl = False
+        if stream_callback is not None:
+            argv, use_jsonl = self._stream_cli_argv(base_argv, project_dir, session_id=session_id)
+        else:
+            argv = base_argv
+
+        res = self._run_once(argv, cwd, timeout, pid_callback, project_dir, stream_callback, stream_file, use_jsonl)
+        # If resuming a prior CLI session failed (e.g. session expired or pruned), transparently retry fresh once!
+        if session_id and use_jsonl and res.status == "failed" and project_dir is not None:
+            fresh_argv, fresh_jsonl = self._stream_cli_argv(base_argv, project_dir, session_id="")
+            res = self._run_once(fresh_argv, cwd, timeout, pid_callback, project_dir, stream_callback, stream_file, fresh_jsonl)
+        return res
+
+    def _run_once(self, argv: list[str], cwd: Path, timeout: int | None, pid_callback, project_dir: Path | None,
+                  stream_callback, stream_file: Path | None, use_jsonl: bool) -> Result:
         start = time.monotonic()
         out, err = bytearray(), bytearray()
         overflow = [False, False]
         try:
             env = os.environ.copy()
             env.pop("MINIMAX_API_KEY", None)
-            argv = self.argv(prompt, workdir, images, project_dir) if project_dir is not None else self.argv(prompt, workdir, images)
+            if stream_file is not None:
+                env["HUB_STREAM_FILE"] = str(stream_file)
             p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                                  env=env)
@@ -167,18 +346,65 @@ class Adapter:
             pid_callback(p.pid)
 
         def drain(pipe, buf, index):
-            while True:
-                block = pipe.read(65536)
-                if not block:
-                    break
-                space = MAX_CAPTURE - len(buf)
-                if len(block) > space: overflow[index] = True
-                if space > 0: buf.extend(block[:space])
-            pipe.close()
+            fd = pipe.fileno()
+            try:
+                while True:
+                    block = os.read(fd, 4096)
+                    if not block:
+                        break
+                    space = MAX_CAPTURE - len(buf)
+                    if len(block) > space: overflow[index] = True
+                    if space > 0: buf.extend(block[:space])
+            except OSError:
+                pass
+            finally:
+                pipe.close()
 
         threads = [threading.Thread(target=drain, args=(p.stdout, out, 0), daemon=True),
                    threading.Thread(target=drain, args=(p.stderr, err, 1), daemon=True)]
         for t in threads: t.start()
+        stop_watch = threading.Event()
+        watcher = None
+        if stream_callback is not None:
+            def watch():
+                last_sent = ("", "", ())
+                while not stop_watch.wait(0.15):
+                    text, activity, tools = "", "", []
+                    if use_jsonl and out:
+                        parsed = parse_cli_jsonl(self.name, bytes(out))
+                        if parsed["parsed"]:
+                            text = parsed["text"][-24000:]
+                            activity = parsed["activity"]
+                            tools = parsed["tools"]
+                    if not text and stream_file is not None and stream_file.is_file():
+                        try:
+                            data = json.loads(stream_file.read_text(encoding="utf-8"))
+                            text = str(data.get("text") or "")
+                            activity = "💭 正在思考推理…" if data.get("thinking") else (f"正在实时生成（{len(text)} 字）…" if text else "已连接接口，等待首字…")
+                        except (OSError, ValueError):
+                            pass
+                    if not text and not use_jsonl and out:
+                        text = bytes(out[-24000:]).decode("utf-8", "replace")
+                        activity = f"正在实时输出（{len(out)} B）…"
+                    if not activity and err:
+                        lines = [ln.strip() for ln in bytes(err[-2048:]).decode("utf-8", "replace").splitlines() if ln.strip()]
+                        if lines:
+                            activity = lines[-1][:100]
+                    if not activity:
+                        elapsed_s = int(time.monotonic() - start)
+                        activity = "正在读写项目与执行工具…" if project_dir is not None else f"AI 正在处理（{elapsed_s}s）…"
+                    cur = (text, activity, tuple(tools))
+                    if cur != last_sent:
+                        last_sent = cur
+                        try:
+                            stream_callback(text, activity, tools)
+                        except TypeError:
+                            try: stream_callback(text, activity)
+                            except Exception: pass
+                        except Exception:
+                            pass
+            watcher = threading.Thread(target=watch, name=f"stream-{self.name}", daemon=True)
+            watcher.start()
         expired = False
         try:
             p.wait(timeout=timeout or self.timeout)
@@ -190,24 +416,49 @@ class Adapter:
         # The CLI may exit while a descendant still holds stdout/stderr open.
         # A completed invocation must not leave a background process behind.
         if not expired: self._kill_group_and_children(p)
+        stop_watch.set()
+        if watcher is not None: watcher.join(timeout=1)
         for t in threads: t.join(timeout=5)
         duration = time.monotonic() - start
-        output = out.decode("utf-8", "replace")
+
+        captured_session = ""
+        captured_usage: dict | None = None
+        captured_tools: list[str] | None = None
+        if use_jsonl and out:
+            parsed = parse_cli_jsonl(self.name, bytes(out))
+            if parsed["parsed"]:
+                output = parsed["text"]
+                captured_session = parsed["session_id"]
+                captured_usage = parsed["usage"] or None
+                captured_tools = parsed["tools"] or None
+            else:
+                output = out.decode("utf-8", "replace")
+        else:
+            output = out.decode("utf-8", "replace")
+
+        if captured_usage is None and stream_file is not None and stream_file.is_file():
+            try:
+                sf = json.loads(stream_file.read_text(encoding="utf-8"))
+                if isinstance(sf.get("usage"), dict) and sf["usage"]:
+                    captured_usage = sf["usage"]
+            except (OSError, ValueError):
+                pass
+
         stderr = err.decode("utf-8", "replace")
         if overflow[0]: output += "\n[stdout truncated at 4 MiB]"
         if overflow[1]: stderr += "\n[stderr truncated at 4 MiB]"
         if expired:
-            return Result("timeout", output, stderr[-3000:], duration)
+            return Result("timeout", output, stderr[-3000:], duration, session_id=captured_session, usage=captured_usage, tools=captured_tools)
         if any(overflow):
             return Result("failed", output, (stderr[-2800:] + "\nOutput exceeded 4 MiB limit")[-3000:], duration)
         if p.returncode == 0:
             if not output.strip():
                 return Result("failed", output, (stderr[-2986:] + "\nempty output")[-3000:], duration)
-            return Result("done", output, stderr[-3000:], duration)
+            return Result("done", output, stderr[-3000:], duration, session_id=captured_session, usage=captured_usage, tools=captured_tools)
         if self.name == "minimax" or getattr(self, "worker_codes", False):
             return Result("needs_login" if p.returncode == 10 else "failed", output,
                           stderr[-3000:], duration, retryable=p.returncode == 11)
-        tail = "\n".join(stderr.splitlines()[-20:])
+        tail = "\n".join((stderr + "\n" + output[-1500:]).splitlines()[-25:])
         if UNAVAILABLE_RE.search(tail):
             return Result("failed", output, stderr[-3000:], duration, disable_agent=True)
         if LOGIN_RE.search(tail):

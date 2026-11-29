@@ -9,8 +9,12 @@ import json
 import os
 import re
 import shlex
+import urllib.error
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
+import extras
 import providers
 
 BUILTIN = ("claude", "codex", "gemini", "minimax")
@@ -23,6 +27,7 @@ DEFAULTS = {
                                                                else Path.home() / "AgentProjects"),
     "forbidden_paths": [],
     "custom_agents": [],
+    "personas": {},
 }
 
 
@@ -34,6 +39,10 @@ def key_file(name: str) -> Path:
     return config_dir() / f"{name}.env"
 
 
+def webhook_file() -> Path:
+    return config_dir() / "webhook.env"
+
+
 def load() -> dict:
     data = dict(DEFAULTS)
     try:
@@ -42,6 +51,8 @@ def load() -> dict:
     except (OSError, ValueError):
         pass
     data["custom_agents"] = [a for a in data.get("custom_agents") or [] if isinstance(a, dict) and NAME_RE.fullmatch(str(a.get("name", ""))) and a["name"] not in BUILTIN]
+    raw_p = data.get("personas")
+    data["personas"] = {str(k): str(v).strip()[:1000] for k, v in (raw_p.items() if isinstance(raw_p, dict) else []) if NAME_RE.fullmatch(str(k)) and str(v).strip()}
     return data
 
 
@@ -111,13 +122,101 @@ def validate_agent(spec: dict) -> dict:
     return out
 
 
+def save_webhook(url: str):
+    url = str(url or "").strip()
+    if not url:
+        try:
+            webhook_file().unlink()
+        except OSError:
+            pass
+        return
+    if not (url.startswith("https://") or LOCAL_URL.fullmatch(url)) or len(url) > 500 or any(c.isspace() for c in url):
+        raise ValueError("Webhook 地址需要以 https:// 开头（本机测试可用 http://127.0.0.1）")
+    _write_private(webhook_file(), f"WEBHOOK_URL={url}\n")
+
+
+def load_webhook() -> str:
+    path = webhook_file()
+    try:
+        st = path.stat()
+        if not path.is_file() or (st.st_mode & 0o777) != 0o600:
+            return ""
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("WEBHOOK_URL="):
+                return line[len("WEBHOOK_URL="):].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _mask_webhook(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    tail = url[-4:] if len(url) > 24 else ""
+    return f"{parsed.scheme}://{parsed.netloc}/…{tail}"
+
+
+def send_webhook(url: str, title: str, message: str, extra: dict | None = None) -> tuple[bool, str]:
+    """Deliver a notification to Feishu / WeCom / DingTalk / Slack / Discord / Bark / generic JSON webhook."""
+    url = str(url or "").strip()
+    if not url:
+        return False, "未配置 Webhook"
+    full_text = f"【Agent Team Hub】{title}\n{message}".strip()
+    host = (urlparse(url).netloc or "").lower()
+    if "feishu.cn" in host or "larksuite.com" in host:
+        payload = {"msg_type": "text", "content": {"text": full_text}}
+    elif "qyapi.weixin.qq.com" in host or "oapi.dingtalk.com" in host:
+        payload = {"msgtype": "text", "text": {"content": full_text}}
+    elif "discord.com" in host or "discordapp.com" in host:
+        payload = {"content": full_text[:1900]}
+    elif "hooks.slack.com" in host:
+        payload = {"text": full_text}
+    else:
+        payload = {"text": full_text, "title": title, "message": message, **(extra or {})}
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "agent-team-hub/1.1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read(4096)
+        return True, "通知已发送"
+    except urllib.error.HTTPError as exc:
+        return False, f"Webhook 返回 HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False, "Webhook 连接失败"
+
+
+def validate_personas(raw) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError("角色卡数据格式错误")
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        name = str(k or "").strip().lower()
+        text = str(v or "").strip()
+        if not NAME_RE.fullmatch(name):
+            raise ValueError(f"无效的 AI 编号：{name}")
+        if len(text) > 1000:
+            raise ValueError(f"{name} 的角色说明最多 1000 字")
+        if text:
+            out[name] = text
+    return out
+
+
 def public_view(data: dict) -> dict:
-    """What the UI may see: never the key itself."""
+    """What the UI may see: never the key or full webhook token itself."""
     agents = []
     for a in data["custom_agents"]:
         a = dict(a)
         a["has_key"] = key_file(a["name"]).is_file()
         agents.append(a)
+    wh = load_webhook()
     return {"owner_name": data["owner_name"], "dev_root": data["dev_root"], "forbidden_paths": data["forbidden_paths"],
             "custom_agents": agents, "builtin": list(BUILTIN), "config_dir": str(config_dir()),
+            "has_webhook": bool(wh), "webhook_hint": _mask_webhook(wh),
+            "personas": dict(data.get("personas") or {}),
+            "persona_presets": extras.PERSONA_PRESETS,
             "catalog": providers.catalog()}

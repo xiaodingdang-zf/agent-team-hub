@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -134,10 +136,91 @@ def load_images(paths: list[str]) -> list[dict]:
 
 # ---------- plan mode (Anthropic-compatible) ----------
 
+def _emit_mm_stream(stream_path: str, text: str, thinking: bool, key: str, usage: dict | None = None):
+    if not stream_path:
+        return
+    try:
+        payload = {"text": redact(text, key)[-24000:], "thinking": thinking}
+        if usage:
+            payload["usage"] = usage
+        tmp = Path(stream_path + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(Path(stream_path))
+    except OSError:
+        pass
+
+
+def _consume_mm_sse(response, key: str, stream_path: str) -> dict:
+    text_parts: list[str] = []
+    think_parts: list[str] = []
+    stop_reason = ""
+    usage: dict = {}
+    total = 0
+    last_emit = 0.0
+    while True:
+        line_b = response.readline(262144)
+        if not line_b:
+            break
+        total += len(line_b)
+        if total > 4 * 1024 * 1024:
+            raise ValueError("MiniMax stream exceeded limit")
+        line = line_b.decode("utf-8", "replace").strip()
+        if not line or not line.startswith("data:"):
+            continue
+        raw_ev = line[5:].strip()
+        if raw_ev == "[DONE]":
+            break
+        try:
+            ev = json.loads(raw_ev)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("base_resp"):
+            return ev
+        etype = ev.get("type")
+        if etype == "error":
+            return ev
+        if etype == "message_start":
+            u = ((ev.get("message") or {}).get("usage")) or {}
+            if u.get("input_tokens"):
+                usage["input_tokens"] = int(u["input_tokens"])
+        elif etype == "content_block_delta":
+            delta = ev.get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text"):
+                text_parts.append(str(delta["text"]))
+            elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                think_parts.append(str(delta["thinking"]))
+        elif etype == "message_delta":
+            d = ev.get("delta") or {}
+            if d.get("stop_reason"):
+                stop_reason = str(d["stop_reason"])
+            u = ev.get("usage") or {}
+            if u.get("output_tokens"):
+                usage["output_tokens"] = int(u["output_tokens"])
+        now_t = time.monotonic()
+        if stream_path and now_t - last_emit >= 0.12:
+            last_emit = now_t
+            joined = "".join(text_parts)
+            _emit_mm_stream(stream_path, joined, bool(think_parts and not joined.strip()), key, usage or None)
+    joined = "".join(text_parts)
+    if stream_path:
+        _emit_mm_stream(stream_path, joined, False, key, usage or None)
+    content = []
+    if think_parts:
+        content.append({"type": "thinking", "thinking": "".join(think_parts)})
+    if joined:
+        content.append({"type": "text", "text": joined})
+    return {"type": "message", "stop_reason": stop_reason or "end_turn", "content": content, "usage": usage}
+
+
 def plan_post(key: str, base: str, model: str, prompt: str, budget: int, system: str | None, images: list | None = None):
+    stream_path = os.environ.get("HUB_STREAM_FILE", "").strip()
     content = [*images, {"type": "text", "text": prompt}] if images else prompt
     body = {"model": model, "max_tokens": budget,
             "messages": [{"role": "user", "content": content}]}
+    if stream_path:
+        body["stream"] = True
     if system:
         body["system"] = system
     request = urllib.request.Request(base.rstrip("/") + "/v1/messages",
@@ -146,7 +229,20 @@ def plan_post(key: str, base: str, model: str, prompt: str, budget: int, system:
             "anthropic-version": "2023-06-01", "Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=240) as response:
-            raw = response.read(1024 * 1024 + 1)
+            hdrs = getattr(response, "headers", None)
+            ctype = (hdrs.get("Content-Type", "") if hdrs else "").lower()
+            if stream_path and "text/event-stream" in ctype:
+                payload = _consume_mm_sse(response, key, stream_path)
+            else:
+                raw = response.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    return fail(12, "MiniMax response exceeded limit")
+                payload = json.loads(raw)
+                if stream_path and isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
+                    u = payload["usage"]
+                    _emit_mm_stream(stream_path, "", False, key, {
+                        k: int(u[k]) for k in ("input_tokens", "output_tokens") if isinstance(u.get(k), int)
+                    })
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 404):
             try:
@@ -156,9 +252,6 @@ def plan_post(key: str, base: str, model: str, prompt: str, budget: int, system:
             if "model" in detail:
                 raise ModelRejected() from None
         raise
-    if len(raw) > 1024 * 1024:
-        return fail(12, "MiniMax response exceeded limit")
-    payload = json.loads(raw)
     code = base_code_error(payload)
     if code is not None:
         return code

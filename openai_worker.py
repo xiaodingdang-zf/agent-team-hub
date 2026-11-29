@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -63,13 +65,136 @@ def endpoint(base: str, protocol: str, what: str) -> str:
     return base + ("/chat/completions" if what == "chat" else "/models")
 
 
-def fetch(url: str, hdrs: dict, body: dict | None = None):
+def _emit_stream(stream_path: str, text: str, thinking: bool, key: str, usage: dict | None = None):
+    if not stream_path:
+        return
+    try:
+        clean = redact(strip_think(text), key)
+        payload: dict = {"text": clean[-24000:], "thinking": thinking}
+        if usage:
+            payload["usage"] = usage
+        tmp = Path(stream_path + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(Path(stream_path))
+    except OSError:
+        pass
+
+
+def _extract_usage(obj: dict) -> dict:
+    u = obj.get("usage")
+    if not isinstance(u, dict):
+        return {}
+    inp = u.get("input_tokens") or u.get("prompt_tokens") or 0
+    out = u.get("output_tokens") or u.get("completion_tokens") or 0
+    res = {}
+    if isinstance(inp, int) and inp > 0:
+        res["input_tokens"] = inp
+    if isinstance(out, int) and out > 0:
+        res["output_tokens"] = out
+    return res
+
+
+def fetch(url: str, hdrs: dict, body: dict | None = None, protocol: str = "openai", key: str = "", stream_path: str = ""):
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if body is not None else "GET")
     with urllib.request.urlopen(request, timeout=240) as response:
+        hdrs_resp = getattr(response, "headers", None)
+        ctype = (hdrs_resp.get("Content-Type", "") if hdrs_resp else "").lower()
+        if body and body.get("stream") and "text/event-stream" in ctype:
+            return _consume_sse(response, protocol, key, stream_path)
         raw = response.read(4 * 1024 * 1024 + 1)
     if len(raw) > 4 * 1024 * 1024: raise ValueError("response too large")
-    return json.loads(raw)
+    parsed = json.loads(raw)
+    if stream_path and isinstance(parsed, dict):
+        u = _extract_usage(parsed)
+        if u:
+            _emit_stream(stream_path, "", False, key, u)
+    return parsed
+
+
+def _consume_sse(response, protocol: str, key: str, stream_path: str) -> dict:
+    text_parts: list[str] = []
+    think_parts: list[str] = []
+    finish = ""
+    usage: dict = {}
+    total_bytes = 0
+    last_emit = 0.0
+    while True:
+        line_bytes = response.readline(262144)
+        if not line_bytes:
+            break
+        total_bytes += len(line_bytes)
+        if total_bytes > 8 * 1024 * 1024:
+            raise ValueError("response too large")
+        line = line_bytes.decode("utf-8", "replace").strip()
+        if not line or not line.startswith("data:"):
+            continue
+        payload_str = line[5:].strip()
+        if payload_str == "[DONE]":
+            break
+        try:
+            ev = json.loads(payload_str)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        u_chunk = _extract_usage(ev)
+        if u_chunk:
+            usage.update(u_chunk)
+        if protocol == "anthropic":
+            etype = ev.get("type")
+            if etype == "error":
+                raise ValueError("anthropic stream error")
+            if etype == "message_start":
+                u_msg = _extract_usage(ev.get("message") or {})
+                if u_msg:
+                    usage.update(u_msg)
+            elif etype == "content_block_delta":
+                delta = ev.get("delta") or {}
+                dtype = delta.get("type")
+                if dtype == "text_delta" and delta.get("text"):
+                    text_parts.append(str(delta["text"]))
+                elif dtype == "thinking_delta" and delta.get("thinking"):
+                    think_parts.append(str(delta["thinking"]))
+            elif etype == "message_delta":
+                stop = (ev.get("delta") or {}).get("stop_reason")
+                if stop:
+                    finish = str(stop)
+        else:
+            choices = ev.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                ch = choices[0]
+                if ch.get("finish_reason"):
+                    finish = str(ch["finish_reason"])
+                delta = ch.get("delta") or {}
+                if isinstance(delta, dict):
+                    c = delta.get("content")
+                    if isinstance(c, str) and c:
+                        text_parts.append(c)
+                    elif isinstance(c, list):
+                        text_parts.extend(str(p.get("text", "")) for p in c if isinstance(p, dict))
+                    rc = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(rc, str) and rc:
+                        think_parts.append(rc)
+        now_t = time.monotonic()
+        if stream_path and now_t - last_emit >= 0.12:
+            last_emit = now_t
+            joined = "".join(text_parts)
+            _emit_stream(stream_path, joined, bool(think_parts and not strip_think(joined).strip()), key, usage or None)
+    joined = "".join(text_parts)
+    if stream_path:
+        _emit_stream(stream_path, joined, False, key, usage or None)
+    if protocol == "anthropic":
+        content = []
+        if think_parts:
+            content.append({"type": "thinking", "thinking": "".join(think_parts)})
+        if joined:
+            content.append({"type": "text", "text": joined})
+        return {"content": content, "stop_reason": finish or "end_turn", "usage": usage}
+    msg: dict = {"content": joined}
+    if think_parts:
+        msg["reasoning_content"] = "".join(think_parts)
+    return {"choices": [{"message": msg, "finish_reason": finish or "stop"}], "usage": usage}
 
 
 # ---------------------------------------------------------------- images
@@ -130,14 +255,17 @@ def final_text(payload, protocol: str) -> tuple[str, str]:
 
 
 def ask(base, key, model, protocol, auth, prompt, images, budget, system=None):
+    stream_path = os.environ.get("HUB_STREAM_FILE", "").strip()
+    use_stream = bool(stream_path)
     message = user_message(prompt, images, protocol)
     if protocol == "anthropic":
         body = {"model": model, "max_tokens": budget, "messages": [message]}
+        if use_stream: body["stream"] = True
         if system: body["system"] = system
     else:
         messages = ([{"role": "system", "content": system}] if system else []) + [message]
-        body = {"model": model, "messages": messages, "stream": False, "max_tokens": budget}
-    return final_text(fetch(endpoint(base, protocol, "chat"), headers(key, protocol, auth), body), protocol)
+        body = {"model": model, "messages": messages, "stream": use_stream, "max_tokens": budget}
+    return final_text(fetch(endpoint(base, protocol, "chat"), headers(key, protocol, auth), body, protocol, key, stream_path), protocol)
 
 
 def http_error(exc: urllib.error.HTTPError) -> int:
