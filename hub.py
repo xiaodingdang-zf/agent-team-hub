@@ -2828,9 +2828,17 @@ class Hub:
             task_row = self.db.execute("SELECT mode FROM tasks WHERE id=?", (task_id,)).fetchone() if task_id else None
             order = "CASE WHEN event_at IS NULL THEN 1 ELSE 0 END,event_at,rowid" if task_row and task_row["mode"] == "discuss" else "rowid"
             messages = [dict(x) for x in self.db.execute(f"SELECT * FROM messages WHERE task_id=? ORDER BY {order}", (task_id,))] if task_id else []
+            out_cap = 200000 if task_id else 16000
             for m in messages:
-                if m["output"] and len(m["output"]) > 16000:
-                    m["output"] = "[Showing final 16,000 characters; full output in artifact_path]\n" + m["output"][-16000:]
+                if m["output"] and len(m["output"]) > out_cap:
+                    head_n = int(out_cap * 0.8)
+                    tail_n = out_cap - head_n
+                    omitted = len(m["output"]) - out_cap
+                    m["output"] = (
+                        m["output"][:head_n]
+                        + f"\n\n[...中间省略 {omitted:,} 字；完整全文可点右上角「导出报告」查看...]\n\n"
+                        + m["output"][-tail_n:]
+                    )
             if task_id:
                 labels = {}
                 folder = self.root / "runs" / task_id / "attachments"

@@ -437,6 +437,17 @@ class V13FeaturesTests(unittest.TestCase):
                 self.assertIsNotNone(nxt)
                 hub._execute(nxt[0])
             self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0], "done")
+
+            # Long deliverable (>16,000 chars) in task detail snapshot must NOT be truncated at 16,000 chars
+            long_doc = "# 完整交付方案开头\n\n" + ("核心题目与解析内容行。\n" * 2200) + "\n## 结尾验收总结"
+            self.assertGreater(len(long_doc), 24000)
+            rep_id = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND kind='report'", (tid,)).fetchone()[0]
+            hub.db.execute("UPDATE messages SET output=? WHERE id=?", (long_doc, rep_id))
+            snap_msgs = hub.snapshot(tid)["messages"]
+            rep_msg = [m for m in snap_msgs if m["id"] == rep_id][0]
+            self.assertEqual(rep_msg["output"], long_doc)
+            self.assertTrue(rep_msg["output"].startswith("# 完整交付方案开头"))
+            self.assertTrue(rep_msg["output"].endswith("## 结尾验收总结"))
         finally:
             hub.close()
 
