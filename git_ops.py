@@ -333,6 +333,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
     env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_TOKEN", "_SECRET"))}
     env["CI"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     start = time.monotonic()
     p = None
     try:
@@ -340,7 +341,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
             ["/bin/sh", "-c", cmd],
             cwd=str(cwd), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, start_new_session=True, env=env,
+            text=True, encoding="utf-8", errors="replace", start_new_session=True, env=env,
         )
         out, _ = p.communicate(timeout=timeout)
         duration = round(time.monotonic() - start, 2)

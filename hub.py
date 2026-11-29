@@ -564,12 +564,31 @@ class Hub:
             return "\n\n【多多哥提供的文件】\n" + self.files_text(task["id"], names, copied=copied)
         except ValueError: return ""
 
+    def _max_discuss_agents(self) -> int:
+        try:
+            return max(2, min(16, int(self.settings.get("max_discuss_agents") or 6)))
+        except (TypeError, ValueError):
+            return 6
+
+    def _max_task_agents(self) -> int:
+        try:
+            return max(2, min(20, int(self.settings.get("max_task_agents") or 8)))
+        except (TypeError, ValueError):
+            return 8
+
+    def _subtask_cap(self) -> int:
+        return max(LEADER_MAX_SUBTASKS, self._max_task_agents())
+
     def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None, use_worktree: bool = False, verify_cmd: str = "") -> str:
         title, goal, initiator = str(title).strip(), str(goal).strip(), str(initiator).strip()
         if not title or len(title) > 200 or not goal or len(goal) > 20000 or not initiator or len(initiator) > 100:
             raise ValueError("Invalid title, goal, or initiator")
-        if mode not in ("pipeline", "relay", "discuss", "leader", "arena") or not agents or len(agents) > (4 if mode in ("discuss", "arena") else MAX_HOPS) or len(set(agents)) != len(agents):
+        max_d, max_t = self._max_discuss_agents(), self._max_task_agents()
+        cap = max_d if mode in ("discuss", "arena") else max_t
+        if mode not in ("pipeline", "relay", "discuss", "leader", "arena") or not agents or len(set(agents)) != len(agents):
             raise ValueError("Invalid mode or agent list")
+        if len(agents) > cap:
+            raise ValueError(f"当前模式最多选 {cap} 位 AI（可在右上角「设置」里调高上限）")
         if mode == "arena" and len(agents) < 2:
             raise ValueError("竞技场（PK）模式请至少选 2 位参赛 AI")
         if mode == "discuss" and (type(rounds) is not int or not 1 <= rounds <= 4):
@@ -583,7 +602,7 @@ class Hub:
         if mode == "leader":
             if not leader: raise ValueError("Leader 模式要先选一位 Leader")
             if leader not in agents: agents = list(agents) + [leader]
-            if len(agents) > 5: raise ValueError("Invalid mode or agent list")
+            if len(agents) > max_t + 1: raise ValueError(f"Leader 模式最多 {max_t} 位组员（可在「设置」调高）")
         elif mode == "arena":
             if not leader: leader = contenders[0]
             if leader not in agents: agents = list(agents) + [leader]
@@ -992,7 +1011,8 @@ class Hub:
             if not agent or agent["status"] in ("manual", "unavailable", "needs_login"):
                 raise ValueError("Agent unavailable")
             max_hop = self.db.execute("SELECT MAX(hop) FROM messages WHERE task_id=?", (task_id,)).fetchone()[0] or 0
-            if max_hop >= MAX_HOPS:
+            hop_cap = max(MAX_HOPS, len(json.loads(task["agents"])))
+            if max_hop >= hop_cap:
                 self.db.execute("UPDATE tasks SET status='hop_limit',finished_at=? WHERE id=?", (now(), task_id))
                 raise ValueError("Hop limit")
             mid = uuid.uuid4().hex
@@ -1259,7 +1279,7 @@ class Hub:
             total = self.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND to_agent!=''", (task["id"],)).fetchone()[0]
             if total >= LEADER_MAX_MESSAGES:
                 return False
-        elif (message["hop"] or 0) >= MAX_HOPS:
+        elif (message["hop"] or 0) >= max(MAX_HOPS, len(json.loads(task["agents"] or "[]")) + 2):
             return False
         base = (message["prompt"] or "").split("\n\n【自动门禁未通过")[0]
         err_tail = self._clip(vr.get("output") or "（无输出）", 3000)
@@ -1388,12 +1408,22 @@ class Hub:
         else:
             owner, root, forbidden = self.settings["owner_name"], str(self.dev_root), self.settings["forbidden_paths"]
         personas = settings_mod.validate_personas(data["personas"]) if "personas" in data else dict(self.settings.get("personas") or {})
+        if "max_discuss_agents" in data or "max_task_agents" in data:
+            max_d, max_t = settings_mod.validate_limits(
+                data.get("max_discuss_agents", self._max_discuss_agents()),
+                data.get("max_task_agents", self._max_task_agents()),
+            )
+        else:
+            max_d, max_t = self._max_discuss_agents(), self._max_task_agents()
         if "webhook_url" in data:
             settings_mod.save_webhook(data.get("webhook_url") or "")
         elif data.get("clear_webhook") is True:
             settings_mod.save_webhook("")
         with self.lock:
-            self.settings.update(owner_name=owner, dev_root=root, forbidden_paths=forbidden, personas=personas)
+            self.settings.update(
+                owner_name=owner, dev_root=root, forbidden_paths=forbidden, personas=personas,
+                max_discuss_agents=max_d, max_task_agents=max_t,
+            )
             settings_mod.save(self.settings)
             self.dev_root = Path(root)
             adapters_mod.OWNER_NAME = owner
@@ -1497,10 +1527,11 @@ class Hub:
     def _plan_prompt(self, task, feedback: str = "") -> str:
         team = self._team(task)
         caps = "\n".join(f"- {self._caps(a)}" for a in team)
+        scap = self._subtask_cap()
         return (f"你是这个任务的 Leader（负责人）：先把任务拆成子任务、分给团队成员，之后逐个验收，最后写验收报告。现在做第一步：拆分计划。\n\n"
                 f"{self._leader_ctx(task)}\n\n团队成员与能力（只能用这些编号分配）：\n{caps}\n\n"
                 "要求：\n"
-                f"1. 拆成 1–{LEADER_MAX_SUBTASKS} 个子任务；每个子任务只交给一个成员，严格按能力分配（读写文件、跑命令的活不要给做不到的成员）。你自己也可以接子任务。\n"
+                f"1. 拆成 1–{scap} 个子任务；每个子任务只交给一个成员，严格按能力分配（读写文件、跑命令的活不要给做不到的成员）。你自己也可以接子任务。\n"
                 "2. 每个子任务写清：要做什么（instructions，含交付物的文件名或形式）、合格标准（acceptance，必须可以检查，例如「项目目录里有 测试方案.md，含用例表、通过标准、风险三节」）。\n"
                 "3. 可选填 `depends_on`（前置子任务的序号数组，从 1 开始，如 `[]` 表示无前置依赖、可与其他不同成员的子任务并行启动；`[1]` 表示等第 1 步验收通过后再跑；不填则默认按顺序串行）。\n"
                 "4. 任务书里「尚未确定」的事项，按其中的推荐做法写进相关子任务，不要留给执行者去问。\n"
@@ -1514,8 +1545,9 @@ class Hub:
         try: data = json.loads(raw)
         except ValueError: return None, "没找到可以解析的 ```json 计划代码块"
         items = data.get("subtasks") if isinstance(data, dict) else None
-        if not isinstance(items, list) or not 1 <= len(items) <= LEADER_MAX_SUBTASKS:
-            return None, f"subtasks 必须是 1–{LEADER_MAX_SUBTASKS} 个子任务的列表"
+        scap = self._subtask_cap()
+        if not isinstance(items, list) or not 1 <= len(items) <= scap:
+            return None, f"subtasks 必须是 1–{scap} 个子任务的列表"
         team, plan = self._team(task), []
         for idx, it in enumerate(items):
             if not isinstance(it, dict): return None, "每个子任务必须是对象"
@@ -2610,7 +2642,8 @@ class Hub:
                     self.db.execute("UPDATE messages SET status='cancelled',finished_at=? WHERE task_id=? AND status='queued'", (now(), task["id"]))
                     return
         if next_name:
-            if message["hop"] >= MAX_HOPS:
+            hop_cap = max(MAX_HOPS, len(agents))
+            if message["hop"] >= hop_cap:
                 self.db.execute("UPDATE tasks SET status='hop_limit',finished_at=? WHERE id=?", (now(), task["id"]))
                 self.db.execute("UPDATE messages SET status='cancelled',finished_at=? WHERE task_id=? AND status='queued'", (now(), task["id"]))
                 return
@@ -2746,6 +2779,7 @@ class Hub:
             live = [v for v in self._live.values() if not task_id or v.get("task_id") == task_id]
             return {"agents": agents, "tasks": tasks, "messages": messages, "heartbeat": heartbeat, "queue": queue, "file_labels": file_labels,
                     "live": live, "schedules": self.list_schedules(), "personas": dict(self.settings.get("personas") or {}),
+                    "limits": {"max_discuss_agents": self._max_discuss_agents(), "max_task_agents": self._max_task_agents()},
                     "owner_name": self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]}
 
     def close(self):

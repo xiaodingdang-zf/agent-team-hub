@@ -28,6 +28,8 @@ DEFAULTS = {
     "forbidden_paths": [],
     "custom_agents": [],
     "personas": {},
+    "max_discuss_agents": 6,
+    "max_task_agents": 8,
 }
 
 
@@ -53,6 +55,14 @@ def load() -> dict:
     data["custom_agents"] = [a for a in data.get("custom_agents") or [] if isinstance(a, dict) and NAME_RE.fullmatch(str(a.get("name", ""))) and a["name"] not in BUILTIN]
     raw_p = data.get("personas")
     data["personas"] = {str(k): str(v).strip()[:1000] for k, v in (raw_p.items() if isinstance(raw_p, dict) else []) if NAME_RE.fullmatch(str(k)) and str(v).strip()}
+    try:
+        data["max_discuss_agents"] = max(2, min(16, int(data.get("max_discuss_agents") or 6)))
+    except (TypeError, ValueError):
+        data["max_discuss_agents"] = 6
+    try:
+        data["max_task_agents"] = max(2, min(20, int(data.get("max_task_agents") or 8)))
+    except (TypeError, ValueError):
+        data["max_task_agents"] = 8
     return data
 
 
@@ -190,6 +200,19 @@ def send_webhook(url: str, title: str, message: str, extra: dict | None = None) 
         return False, "Webhook 连接失败"
 
 
+def validate_limits(max_discuss, max_task) -> tuple[int, int]:
+    try:
+        md = int(max_discuss)
+        mt = int(max_task)
+    except (TypeError, ValueError):
+        raise ValueError("AI 数量上限必须是整数") from None
+    if not 2 <= md <= 16:
+        raise ValueError("群聊与竞技场的单场 AI 数量上限需在 2 到 16 之间")
+    if not 2 <= mt <= 20:
+        raise ValueError("任务模式的单次 AI 数量上限需在 2 到 20 之间")
+    return md, mt
+
+
 def validate_personas(raw) -> dict[str, str]:
     if not isinstance(raw, dict):
         raise ValueError("角色卡数据格式错误")
@@ -219,4 +242,6 @@ def public_view(data: dict) -> dict:
             "has_webhook": bool(wh), "webhook_hint": _mask_webhook(wh),
             "personas": dict(data.get("personas") or {}),
             "persona_presets": extras.PERSONA_PRESETS,
+            "max_discuss_agents": int(data.get("max_discuss_agents") or 6),
+            "max_task_agents": int(data.get("max_task_agents") or 8),
             "catalog": providers.catalog()}

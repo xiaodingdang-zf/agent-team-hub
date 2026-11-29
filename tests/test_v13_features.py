@@ -343,6 +343,36 @@ class V13FeaturesTests(unittest.TestCase):
         finally:
             hub.close()
 
+    def test_configurable_agent_count_limits_for_discuss_and_tasks(self):
+        names = [f"ai_{i}" for i in range(1, 11)]
+        ads = {n: Adapter(n, [sys.executable, FAKE], timeout=5) for n in names}
+        for a in ads.values():
+            a.run = lambda p, w, **kw: Result("done", "OK", "", 0.01)
+        hub = Hub(self.root / "hub_limits", ads, start_scheduler=False)
+        for n in names:
+            hub.db.execute("UPDATE agents SET status='available' WHERE name=?", (n,))
+        try:
+            # Default discuss limit is 6 -> 7 agents rejected until user raises limit in settings
+            with self.assertRaises(ValueError):
+                hub.create_task("七人会", "讨论", names[:7], "discuss", rounds=1)
+
+            view = hub.update_settings({"max_discuss_agents": 10, "max_task_agents": 12})
+            self.assertEqual((view["max_discuss_agents"], view["max_task_agents"]), (10, 12))
+            self.assertEqual(hub.snapshot()["limits"], {"max_discuss_agents": 10, "max_task_agents": 12})
+
+            # Now 7-agent group chat and 10-agent pipeline both succeed and run all 10 steps cleanly!
+            chat_id = hub.create_task("七人圆桌", "讨论架构", names[:7], "discuss", rounds=1)
+            self.assertIsNotNone(chat_id)
+
+            pipe_id = hub.create_task("十人流水线", "依次处理", names[:10], "pipeline")
+            for _ in range(10):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued'", (pipe_id,)).fetchone()
+                self.assertIsNotNone(nxt)
+                hub._execute(nxt[0])
+            self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (pipe_id,)).fetchone()[0], "done")
+        finally:
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()
