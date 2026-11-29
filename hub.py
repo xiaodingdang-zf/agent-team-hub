@@ -76,7 +76,7 @@ LEADER_MAX_REWORK = 2       # Leader may send a subtask back this many times bef
 LEADER_MAX_ASKS = 2         # worker questions the Leader answers per subtask before escalating
 LEADER_MAX_MESSAGES = 240
 PLAN_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
-VERDICT_RE = re.compile(r"^[\s>*#_`-]*验收\s*[:：]\s*\**\s*(通过|打回|问多多哥)", re.M)
+VERDICT_RE = re.compile(r"^[\s>*#_`-]*验收(?:结果|结论)?\s*[:：]\s*\**\s*(通过|合格|打回|不通过|驳回|问多多哥|需确认|需要确认)", re.M)
 ARENA_PICK_RE = re.compile(r"推荐方案\s*[:：]\s*\**`?([a-zA-Z0-9_-]+)`?\**", re.M)
 ESCALATE_RE = re.compile(r"^[\s>*#_`-]*(需要多多哥确认|需要确认)\s*[:：]")
 REDO_MARK = "\n\n【上一版产出】\n"
@@ -315,7 +315,7 @@ class Hub:
             adapters_mod.OWNER_NAME = self.settings["owner_name"]
             adapters_mod.set_forbidden(self.settings["forbidden_paths"])
         else:                  # tests: defaults, nothing read from the user's machine
-            self.settings = dict(settings_mod.DEFAULTS, custom_agents=[])
+            self.settings = dict(settings_mod.DEFAULTS, custom_agents=[], max_rework=LEADER_MAX_REWORK)
             self.custom = {}
             self.dev_root = DEV_ROOT
         self.adapters = adapters
@@ -578,6 +578,25 @@ class Hub:
 
     def _subtask_cap(self) -> int:
         return max(LEADER_MAX_SUBTASKS, self._max_task_agents())
+
+    def _max_rework(self) -> int:
+        try:
+            return max(1, min(10, int(self.settings.get("max_rework") or LEADER_MAX_REWORK)))
+        except (TypeError, ValueError):
+            return LEADER_MAX_REWORK
+
+    @staticmethod
+    def _parse_verdict(output: str) -> str:
+        head = "\n".join((output or "").splitlines()[:20])
+        m = VERDICT_RE.search(head)
+        if not m:
+            return ""
+        raw = m.group(1)
+        if raw in ("通过", "合格"):
+            return "通过"
+        if raw in ("打回", "不通过", "驳回"):
+            return "打回"
+        return "问多多哥"
 
     def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None, use_worktree: bool = False, verify_cmd: str = "") -> str:
         title, goal, initiator = str(title).strip(), str(goal).strip(), str(initiator).strip()
@@ -1342,14 +1361,16 @@ class Hub:
         content = str(content or "").strip()
         recommend = action == "recommend"
         if recommend: action, content = "answer", RECOMMEND_TEXT
-        if action not in ("approve", "redo", "edit", "answer"): raise ValueError("Unknown action")
-        if action != "approve" and not content: raise ValueError("请先写内容")
+        if action not in ("approve", "redo", "edit", "answer", "reassign"): raise ValueError("Unknown action")
         if len(content) > 20000: raise ValueError("内容太长（上限 2 万字）")
         with self.lock:
             task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if not task or task["mode"] == "discuss" or task["status"] != "waiting_user" or not task["pending_mid"]:
                 raise ValueError("这个任务现在没有等你确认的步骤")
             m = self.db.execute("SELECT * FROM messages WHERE id=?", (task["pending_mid"],)).fetchone()
+            allow_empty_redo = bool(task["mode"] == "leader" and task["pending_kind"] == "review" and action == "redo" and self._parse_verdict(m["output"] or "") == "打回")
+            if action != "approve" and not content and not allow_empty_redo:
+                raise ValueError("请先写内容")
             if recommend and task["pending_kind"] != "question" and not (task["mode"] == "leader" and task["pending_kind"] == "review") and not (task["mode"] == "arena" and task["pending_kind"] == "arena"):
                 raise ValueError("现在不是 AI 提问的步骤")
             if task["mode"] == "leader" and task["pending_kind"] == "failed" and action not in ("approve", "answer"):
@@ -1431,13 +1452,14 @@ class Hub:
         else:
             owner, root, forbidden = self.settings["owner_name"], str(self.dev_root), self.settings["forbidden_paths"]
         personas = settings_mod.validate_personas(data["personas"]) if "personas" in data else dict(self.settings.get("personas") or {})
-        if "max_discuss_agents" in data or "max_task_agents" in data:
-            max_d, max_t = settings_mod.validate_limits(
+        if any(k in data for k in ("max_discuss_agents", "max_task_agents", "max_rework")):
+            max_d, max_t, max_r = settings_mod.validate_limits(
                 data.get("max_discuss_agents", self._max_discuss_agents()),
                 data.get("max_task_agents", self._max_task_agents()),
+                data.get("max_rework", self._max_rework()),
             )
         else:
-            max_d, max_t = self._max_discuss_agents(), self._max_task_agents()
+            max_d, max_t, max_r = self._max_discuss_agents(), self._max_task_agents(), self._max_rework()
         if "webhook_url" in data:
             settings_mod.save_webhook(data.get("webhook_url") or "")
         elif data.get("clear_webhook") is True:
@@ -1445,7 +1467,7 @@ class Hub:
         with self.lock:
             self.settings.update(
                 owner_name=owner, dev_root=root, forbidden_paths=forbidden, personas=personas,
-                max_discuss_agents=max_d, max_task_agents=max_t,
+                max_discuss_agents=max_d, max_task_agents=max_t, max_rework=max_r,
             )
             settings_mod.save(self.settings)
             self.dev_root = Path(root)
@@ -1797,12 +1819,11 @@ class Hub:
             extra = f"你上次提的问题：\n{self._clip(question, 2000)}\n\nLeader 的回答（据此直接完成，不要再问同样的问题）：\n{self._clip(output, 3000)}"
             self._leader_queue(task, plan[i]["agent"], self._work_prompt(task, plan, i, extra), "work", i, frm=task["leader"])
         elif kind == "review":
-            match = VERDICT_RE.search("\n".join((output or "").splitlines()[:6]))
-            verdict = match.group(1) if match else ""
+            verdict = self._parse_verdict(output)
             if verdict == "通过": self._leader_next(task, plan, i)
             elif verdict == "打回":
                 plan[i]["rework"] = plan[i].get("rework", 0) + 1
-                if plan[i]["rework"] > LEADER_MAX_REWORK:
+                if plan[i]["rework"] > self._max_rework():
                     plan[i]["status"] = "escalated"; self._save_plan(task["id"], plan)
                     self._leader_wait(task, m["id"], "review"); return
                 plan[i]["status"] = "rework"; self._save_plan(task["id"], plan)
@@ -1918,15 +1939,38 @@ class Hub:
             extra = f"之前的问题：\n{self._clip(question, 2000)}\n\n多多哥的回答（据此直接完成）：\n{content}"
             self._leader_queue(task, plan[i]["agent"], self._work_prompt(task, plan, i, extra), "work", i, frm="多多哥")
             return
-        # kind == "review": the Leader escalated a verdict
-        if action == "approve": self._leader_next(task, plan, i)
-        elif action == "redo":
-            task = note(f"子任务 {i + 1} 多多哥要求返工：{content}")
-            plan[i]["rework"], plan[i]["status"] = 0, "rework"; self._save_plan(task["id"], plan)
+        # kind == "review": either rework count hit cap on a 打回 verdict, or Leader asked 问多多哥
+        was_reject = self._parse_verdict(m["output"] or "") == "打回"
+        if action == "approve":
+            self._leader_next(task, plan, i)
+        elif action == "reassign":
+            agent = content.strip()
+            old_ag = plan[i]["agent"]
+            if agent not in self._team(task) or agent == old_ag:
+                raise ValueError("改派对象必须是团队里的其他成员")
+            row = self.db.execute("SELECT status FROM agents WHERE name=?", (agent,)).fetchone()
+            if not row or row["status"] in ("manual", "unavailable", "needs_login"):
+                raise ValueError(f"{agent} 现在不可用")
+            plan[i]["agent"], plan[i]["rework"], plan[i]["status"] = agent, 0, "rework"
+            self._save_plan(task["id"], plan)
+            task = note(f"子任务 {i + 1} 原执行者 {old_ag} 多次返工未过，多多哥改派给 {agent}")
             prev = self._last_work(task["id"], i)
-            extra = f"多多哥要求返工，意见如下，据此修改并交出完整的新版本：\n{content}" + REDO_MARK + self._clip(prev["output"] if prev else "", 4000)
+            extra = (f"原执行者（{old_ag}）的产出未通过 Leader 验收，现在改派由你（{agent}）接手完成。Leader 的打回修改清单如下，请逐项落实并交付完整新版本：\n"
+                     f"{self._clip(m['output'], 4000)}" + REDO_MARK + self._clip(prev["output"] if prev else "", 4000))
+            self._leader_queue(task, agent, self._work_prompt(task, plan, i, extra), "work", i, frm="多多哥")
+        elif action == "redo" or was_reject:
+            # Never loop back to Leader when the review was already a 打回: always send to the Worker AI!
+            user_tip = "" if (recommend or not content) else content
+            if user_tip:
+                task = note(f"子任务 {i + 1} 多多哥补充返工要求：{user_tip}")
+            plan[i]["rework"], plan[i]["status"] = 0, "rework"
+            self._save_plan(task["id"], plan)
+            prev = self._last_work(task["id"], i)
+            leader_fb = f"Leader 上一轮打回意见（必须逐条改到位）：\n{self._clip(m['output'], 4000)}" if (m["output"] or "").strip() else ""
+            tip_fb = f"\n\n多多哥额外补充要求：\n{user_tip}" if user_tip else "\n\n多多哥确认：请严格按照上面 Leader 的打回意见直接修改交付物，完成后再交验。"
+            extra = leader_fb + tip_fb + REDO_MARK + self._clip(prev["output"] if prev else "", 4000)
             self._leader_queue(task, plan[i]["agent"], self._work_prompt(task, plan, i, extra), "work", i, frm="多多哥")
-        else:   # answer / recommend: back to the Leader to finish the verdict
+        else:   # Leader explicitly asked 问多多哥 (or ambiguous non-reject): answer goes back to Leader
             task = note(f"子任务 {i + 1} 验收时多多哥的答复：{content}")
             plan[i]["status"] = "review"; self._save_plan(task["id"], plan)
             prev = self._last_work(task["id"], i)
@@ -2802,7 +2846,7 @@ class Hub:
             live = [v for v in self._live.values() if not task_id or v.get("task_id") == task_id]
             return {"agents": agents, "tasks": tasks, "messages": messages, "heartbeat": heartbeat, "queue": queue, "file_labels": file_labels,
                     "live": live, "schedules": self.list_schedules(), "personas": dict(self.settings.get("personas") or {}),
-                    "limits": {"max_discuss_agents": self._max_discuss_agents(), "max_task_agents": self._max_task_agents()},
+                    "limits": {"max_discuss_agents": self._max_discuss_agents(), "max_task_agents": self._max_task_agents(), "max_rework": self._max_rework()},
                     "owner_name": self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]}
 
     def close(self):

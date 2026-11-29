@@ -30,6 +30,7 @@ DEFAULTS = {
     "personas": {},
     "max_discuss_agents": 6,
     "max_task_agents": 8,
+    "max_rework": 4,
 }
 
 
@@ -63,6 +64,10 @@ def load() -> dict:
         data["max_task_agents"] = max(2, min(20, int(data.get("max_task_agents") or 8)))
     except (TypeError, ValueError):
         data["max_task_agents"] = 8
+    try:
+        data["max_rework"] = max(1, min(10, int(data.get("max_rework") or 4)))
+    except (TypeError, ValueError):
+        data["max_rework"] = 4
     return data
 
 
@@ -200,17 +205,20 @@ def send_webhook(url: str, title: str, message: str, extra: dict | None = None) 
         return False, "Webhook 连接失败"
 
 
-def validate_limits(max_discuss, max_task) -> tuple[int, int]:
+def validate_limits(max_discuss, max_task, max_rework=4) -> tuple[int, int, int]:
     try:
         md = int(max_discuss)
         mt = int(max_task)
+        mr = int(max_rework)
     except (TypeError, ValueError):
-        raise ValueError("AI 数量上限必须是整数") from None
+        raise ValueError("数量上限必须是整数") from None
     if not 2 <= md <= 16:
         raise ValueError("群聊与竞技场的单场 AI 数量上限需在 2 到 16 之间")
     if not 2 <= mt <= 20:
         raise ValueError("任务模式的单次 AI 数量上限需在 2 到 20 之间")
-    return md, mt
+    if not 1 <= mr <= 10:
+        raise ValueError("Leader 自动打回返工上限需在 1 到 10 次之间")
+    return md, mt, mr
 
 
 def validate_personas(raw) -> dict[str, str]:
@@ -244,4 +252,5 @@ def public_view(data: dict) -> dict:
             "persona_presets": extras.PERSONA_PRESETS,
             "max_discuss_agents": int(data.get("max_discuss_agents") or 6),
             "max_task_agents": int(data.get("max_task_agents") or 8),
+            "max_rework": int(data.get("max_rework") or 4),
             "catalog": providers.catalog()}

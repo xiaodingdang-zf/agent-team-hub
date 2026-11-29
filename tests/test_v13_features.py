@@ -358,9 +358,9 @@ class V13FeaturesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hub.create_task("七人会", "讨论", names[:7], "discuss", rounds=1)
 
-            view = hub.update_settings({"max_discuss_agents": 10, "max_task_agents": 12})
-            self.assertEqual((view["max_discuss_agents"], view["max_task_agents"]), (10, 12))
-            self.assertEqual(hub.snapshot()["limits"], {"max_discuss_agents": 10, "max_task_agents": 12})
+            view = hub.update_settings({"max_discuss_agents": 10, "max_task_agents": 12, "max_rework": 5})
+            self.assertEqual((view["max_discuss_agents"], view["max_task_agents"], view["max_rework"]), (10, 12, 5))
+            self.assertEqual(hub.snapshot()["limits"], {"max_discuss_agents": 10, "max_task_agents": 12, "max_rework": 5})
 
             # Now 7-agent group chat and 10-agent pipeline both succeed and run all 10 steps cleanly!
             chat_id = hub.create_task("七人圆桌", "讨论架构", names[:7], "discuss", rounds=1)
@@ -372,6 +372,71 @@ class V13FeaturesTests(unittest.TestCase):
                 self.assertIsNotNone(nxt)
                 hub._execute(nxt[0])
             self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (pipe_id,)).fetchone()[0], "done")
+        finally:
+            hub.close()
+
+    def test_leader_reject_rework_never_loops_back_to_leader_and_supports_reassign(self):
+        ads = {n: Adapter(n, [sys.executable, FAKE], timeout=5) for n in ("codex", "minimax", "claude")}
+        hub = Hub(self.root / "hub_rework_fix", ads, start_scheduler=False)
+        for n in ads:
+            hub.db.execute("UPDATE agents SET status='available' WHERE name=?", (n,))
+        try:
+            plan_json = '```json\n{"subtasks":[{"title":"编写40题样稿","agent":"minimax","instructions":"写40题","acceptance":"每维10题"}]}\n```'
+            # Leader outputs markdown divider + blank lines before '## 验收结果：打回' on line 8 -> must STILL auto-dispatch worker!
+            reject_with_preamble = "---\n\n### 核查摘要\n已打开文件核查：\n- 题号齐全\n- 但维度分布不对\n\n## 验收结果：打回\n请改为每维 10 题。"
+            steps = [
+                plan_json,
+                "v1 初稿", reject_with_preamble,
+                "v2 二稿", "验收：打回\n还是 8/9/11/12",
+                "v3 三稿", "验收：打回\n仍未改题表",
+                "Claude 接手改好的 v4 终稿", "验收：通过\n四维各10题核对无误", "## 报告\n全部完成",
+            ]
+            idx = [0]
+            seen_workers = []
+
+            def scripted(agent_name):
+                def _run(prompt, workdir, **kw):
+                    seen_workers.append((agent_name, prompt))
+                    out = steps[idx[0]]
+                    idx[0] += 1
+                    return Result("done", out, "", 0.01)
+                return _run
+
+            for n in ads:
+                ads[n].run = scripted(n)
+
+            tid = hub.create_task("测试样稿", "做样稿", ["minimax", "claude"], "leader", leader="codex")
+            # Drain 7 steps: plan -> work1 -> review1(打回 with 7-line preamble: auto-reworks!) -> work2 -> review2(打回: auto-reworks!) -> work3 -> review3(打回: hits cap=2)
+            for _ in range(7):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued'", (tid,)).fetchone()
+                self.assertIsNotNone(nxt)
+                hub._execute(nxt[0])
+
+            t = hub.db.execute("SELECT status, pending_kind FROM tasks WHERE id=?", (tid,)).fetchone()
+            self.assertEqual((t["status"], t["pending_kind"]), ("waiting_user", "review"))
+
+            # Empty-content 'redo' on a 打回 escalation MUST dispatch Worker (minimax), NOT Leader (codex)!
+            hub.step_action(tid, "redo", "")
+            q_work = hub.db.execute("SELECT to_agent, kind, prompt FROM messages WHERE task_id=? AND status='queued'", (tid,)).fetchone()
+            self.assertEqual((q_work["to_agent"], q_work["kind"]), ("minimax", "work"))
+            self.assertIn("仍未改题表", q_work["prompt"])
+
+            # Cancel that queued step and test 1-click 'reassign' to claude on a 打回 escalation!
+            hub.db.execute("DELETE FROM messages WHERE task_id=? AND status='queued'", (tid,))
+            last_rev = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND kind='review' ORDER BY rowid DESC LIMIT 1", (tid,)).fetchone()[0]
+            hub.db.execute("UPDATE tasks SET status='waiting_user', pending_mid=?, pending_kind='review' WHERE id=?", (last_rev, tid))
+
+            hub.step_action(tid, "reassign", "claude")
+            q_claude = hub.db.execute("SELECT to_agent, kind, prompt FROM messages WHERE task_id=? AND status='queued'", (tid,)).fetchone()
+            self.assertEqual((q_claude["to_agent"], q_claude["kind"]), ("claude", "work"))
+            self.assertIn("仍未改题表", q_claude["prompt"])
+
+            # Drain remaining steps (claude work -> codex review 通过 -> codex report)
+            for _ in range(3):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued'", (tid,)).fetchone()
+                self.assertIsNotNone(nxt)
+                hub._execute(nxt[0])
+            self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0], "done")
         finally:
             hub.close()
 
