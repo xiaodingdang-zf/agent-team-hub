@@ -1,0 +1,28 @@
+# 运行数据：数据库、任务记录、日志、收件箱（含你的对话内容，绝不提交）
+hub.sqlite3*
+runs/
+logs/
+inbox/*.json
+inbox/processed/
+inbox/rejected/
+backups/
+
+# 本机环境与个人文件
+.venv/
+__pycache__/
+*.pyc
+.omx/
+.DS_Store
+docs/
+Claude outputs/
+tests/launchd_recovery.py
+tests/real_relay.py
+tests/soak.py
+launchd/*.plist
+!launchd/agent-team-hub.plist.template
+
+# 任何可能是密钥的文件（Key 本来就只存在 ~/.config/agent-team-hub/，这里再兜一层）
+*.env
+.env*
+*.key
+*.pem
