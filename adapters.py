@@ -771,6 +771,15 @@ def discover_agent_models(agent_name: str, adapter: Adapter | None, custom_spec:
             raw_items.append({"id": native_default, "label": f"{native_default}（已配默认）"})
         cached = _DISCOVERED_MODELS.get(f"api:{agent_name}") or []
         raw_items.extend(cached)
+        prov_id = str(custom_spec.get("provider") or agent_name).strip()
+        try:
+            import providers as _prov_mod
+            for p in _prov_mod.PROVIDERS:
+                if p.get("id") == prov_id or p.get("name") == agent_name or (p.get("base_url") and p["base_url"] == custom_spec.get("base_url")):
+                    for pm in p.get("models") or ():
+                        raw_items.append({"id": str(pm), "label": str(pm)})
+        except Exception:
+            pass
     else:
         if exe_name == "opencode":
             if live_refresh and adapter and adapter.command:
@@ -778,6 +787,16 @@ def discover_agent_models(agent_name: str, adapter: Adapter | None, custom_spec:
             raw_items.extend(_DISCOVERED_MODELS.get(f"cli:{agent_name}") or [])
         for k, v in _CURATED_CLI_MODELS.get(exe_name, []):
             raw_items.append({"id": k, "label": v})
+        if custom_spec:
+            prov_id = str(custom_spec.get("provider") or "").strip()
+            try:
+                import providers as _prov_mod
+                for p in _prov_mod.PROVIDERS:
+                    if p.get("id") == prov_id:
+                        for pm in p.get("models") or ():
+                            raw_items.append({"id": str(pm), "label": str(pm)})
+            except Exception:
+                pass
 
     # Merge user-saved / previously used model IDs at the front or deduplicated
     out: list[dict[str, str]] = []
