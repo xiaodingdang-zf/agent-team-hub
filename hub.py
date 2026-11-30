@@ -1679,17 +1679,26 @@ class Hub:
         if name not in self.adapters:
             raise ValueError(f"未知的 AI 成员：{name}")
         spec = self.custom.get(name)
+        note = ""
         if spec and spec.get("type") == "openai":
-            res = self.list_models({
-                "name": name,
-                "base_url": spec["base_url"],
-                "protocol": spec.get("protocol") or "openai",
-                "auth": spec.get("auth") or "bearer",
-            })
+            try:
+                res = self.list_models({
+                    "name": name,
+                    "base_url": spec["base_url"],
+                    "protocol": spec.get("protocol") or "openai",
+                    "auth": spec.get("auth") or "bearer",
+                })
+                fetched = res.get("models") or []
+                with self.lock:
+                    for mid in reversed(fetched[:30]):
+                        self._remember_models({name: mid})
+            except ValueError as exc:
+                # Graceful fallback for subscription Coding Plans that block /models (HTTP 404/405)
+                note = str(exc)
             saved = list((self.settings.get("saved_models") or {}).get(name) or [])
             info = adapters_mod.discover_agent_models(name, self.adapters.get(name), spec, saved_ids=saved, live_refresh=False)
             self._emit_event("refresh", {})
-            return {"agent": name, "count": len(res.get("models") or []), **info}
+            return {"agent": name, "count": len(info.get("models") or []), "note": note, **info}
         saved = list((self.settings.get("saved_models") or {}).get(name) or [])
         info = adapters_mod.discover_agent_models(name, self.adapters.get(name), spec, saved_ids=saved, live_refresh=True)
         self._emit_event("refresh", {})

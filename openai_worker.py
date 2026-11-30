@@ -295,21 +295,64 @@ def load_key(source: str, url: str) -> str:
     raise FileNotFoundError
 
 
+def _extract_model_ids(payload) -> list[str]:
+    """Parse OpenAI, Anthropic, Gemini, Ollama, and custom CN gateway /models JSON shapes."""
+    items = payload
+    if isinstance(payload, dict):
+        for k in ("data", "models", "result", "items"):
+            val = payload.get(k)
+            if isinstance(val, list):
+                items = val
+                break
+            if isinstance(val, dict) and isinstance(val.get("models"), list):
+                items = val["models"]
+                break
+    if not isinstance(items, list):
+        return []
+    found: set[str] = set()
+    for m in items:
+        mid = ""
+        if isinstance(m, str):
+            mid = m.strip()
+        elif isinstance(m, dict):
+            raw = m.get("id") or m.get("slug") or m.get("model") or m.get("name") or ""
+            mid = str(raw).strip()
+            if mid.startswith("models/") and "/" not in mid[7:]:
+                mid = mid[7:]
+        if mid and not mid.startswith("-") and " " not in mid:
+            found.add(mid)
+    return sorted(found)
+
+
 def list_models(opts, key, url) -> int:
-    try:
-        payload = fetch(endpoint(url, opts["protocol"], "models"), headers(key, opts["protocol"], opts["auth"]))
-        items = payload.get("data") if isinstance(payload, dict) else payload
-        ids = sorted({str(m.get("id")) for m in items or [] if isinstance(m, dict) and m.get("id")})
-        if not ids: return fail(12, "服务商没有返回模型列表，请手填模型名")
-        print("\n".join(redact(i, key) for i in ids[:500]))
-        return 0
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404: return fail(12, "这个服务商不提供模型列表接口，请手填模型名")
-        return http_error(exc)
-    except (urllib.error.URLError, TimeoutError):
-        return fail(11, "network error: API 连接失败")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return fail(12, "模型列表的格式看不懂，请手填模型名")
+    candidates = [endpoint(url, opts["protocol"], "models")]
+    # Many Coding Plan endpoints (/api/coding/...) only mount /models on the sibling base path
+    if "/coding/" in url or url.endswith("/coding"):
+        alt_base = url.replace("/api/coding/", "/api/").replace("/coding/", "/")
+        alt_ep = endpoint(alt_base, opts["protocol"], "models")
+        if alt_ep not in candidates:
+            candidates.append(alt_ep)
+    hdrs = headers(key, opts["protocol"], opts["auth"])
+    last_404 = False
+    for target in candidates:
+        try:
+            payload = fetch(target, hdrs)
+            ids = _extract_model_ids(payload)
+            if ids:
+                print("\n".join(redact(i, key) for i in ids[:500]))
+                return 0
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 405):
+                last_404 = True
+                continue
+            return http_error(exc)
+        except (urllib.error.URLError, TimeoutError):
+            return fail(11, "network error: API 连接失败")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    if last_404:
+        return fail(12, "这个订阅/服务商未开放模型列表查询接口，可直接下拉选预置模型或手填模型名")
+    return fail(12, "服务商没有返回模型列表，请手填模型名")
 
 
 def main() -> int:

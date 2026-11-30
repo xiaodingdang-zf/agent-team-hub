@@ -79,8 +79,8 @@ flowchart LR
 | 分类 | 服务商 |
 |---|---|
 | 国际 · 按量付费 API | OpenAI（GPT）、Anthropic（Claude API）、Google Gemini API、xAI（Grok）、Mistral、Groq（极速推理）、Perplexity（联网搜索）、Together AI、Fireworks AI、OpenRouter（一个 Key 用几百个模型） |
-| 国内 · 按量付费 API | DeepSeek、Kimi（月之暗面开放平台）、通义千问（阿里云百炼）、智谱 GLM（开放平台）、MiniMax（按量 API）、豆包（火山方舟）、腾讯混元、百度千帆（文心）、硅基流动（聚合国产开源模型）、阶跃星辰 |
-| 订阅套餐 · 用套餐专属 Key | 智谱 GLM Coding Plan、Kimi Code 会员、阿里云百炼 Coding Plan、火山方舟 Coding Plan、MiniMax Token Plan（订阅） |
+| 国内 · 按量付费 API | DeepSeek、Kimi（月之暗面开放平台）、通义千问（阿里云百炼）、智谱 GLM（开放平台）、小米大模型（Xiaomi MiMo API）、MiniMax（按量 API）、豆包（火山方舟）、腾讯混元、百度千帆（文心）、硅基流动（聚合国产开源模型）、阶跃星辰 |
+| 订阅套餐 · 用套餐专属 Key | 智谱 GLM Coding Plan、Kimi Code 会员、小米 MiMo Token Plan（订阅）、阿里云百炼 Coding Plan、火山方舟 Coding Plan、MiniMax Token Plan（订阅） |
 | 订阅账号 · 官方命令行（登录即用） | Claude Code（Claude Pro / Max）（内置）、Codex（ChatGPT Plus / Pro）（内置）、Antigravity CLI（Google，取代了 Gemini CLI）（内置）、Cursor CLI（Cursor 订阅）、GitHub Copilot CLI（Copilot 订阅）、OpenCode（可接各家账号）、Qwen Code（通义千问）、Kimi Code CLI（Kimi 会员）、Factory Droid、Grok Build CLI（xAI 订阅）、Aider（均支持任务内切换子模型） |
 | 本机模型 · 不用 Key | Ollama、LM Studio |
 | 其他 · 自己填 | 任何 OpenAI / Anthropic 兼容接口（中转站、公司内网网关等），任何支持非交互模式的命令行工具 |
