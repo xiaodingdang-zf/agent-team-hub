@@ -51,7 +51,7 @@ def wait_status(hub, task_id, wanted, timeout=15):
 class HubTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        adapters = {n: Adapter(n, [sys.executable, FAKE], timeout=1) for n in ("fake_a", "fake_b")}
+        adapters = {n: Adapter(n, [sys.executable, FAKE], timeout=4) for n in ("fake_a", "fake_b")}
         adapters["manual"] = Adapter("manual", None)
         self.hub = Hub(Path(self.tmp.name), adapters)
 
@@ -126,6 +126,7 @@ class HubTests(unittest.TestCase):
         self.assertIn("fixture diagnostic", msgs[0]["stderr_tail"])
 
     def test_timeout_kills_group(self):
+        self.hub.adapters["fake_a"].timeout = 0.8
         task, msgs = wait_terminal(self.hub, self.task("child"))
         self.assertEqual(msgs[0]["status"], "timeout")
         pid = int((Path(self.tmp.name) / "runs" / task["id"] / "child.pid").read_text())

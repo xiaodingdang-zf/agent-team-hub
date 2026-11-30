@@ -223,6 +223,7 @@ class ConfigTests(unittest.TestCase):
             bad = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b'{"error":{"message":"unknown model"}}'))
             good = json.dumps({"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}).encode()
             code, out, err, post = self._run_worker(key_file, prompt_file, side_effect=[bad, io.BytesIO(good)])
+            bad.close()
             self.assertEqual((code, out.strip()), (0, "ok"))
             self.assertEqual(json.loads(post.call_args_list[1].args[0].data)["model"], "MiniMax-M3.1-Flash")
 
@@ -234,6 +235,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(code, 12); self.assertIn("1008", err)
             denied = urllib.error.HTTPError("u", 401, secret, {}, None)
             code, out, err, _ = self._run_worker(key_file, prompt_file, side_effect=denied)
+            denied.close()
             self.assertEqual(code, 10); self.assertNotIn(secret[:12], out + err)
 
     def test_minimax_plan_mode_sends_image_blocks(self):

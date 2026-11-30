@@ -958,6 +958,7 @@ class V13FeaturesTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as env_err:
                 local_req(f"/api/tasks/{tid}/file?path=.env")
             self.assertEqual(env_err.exception.code, 400)
+            env_err.exception.close()
 
             # 2. Design Mode Multi-File Site Serving + Inspector Script Injection
             html_bytes, ctype = local_req(f"/api/tasks/{tid}/site/ui/index.html?inspect=1", raw=True)
@@ -973,6 +974,7 @@ class V13FeaturesTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as trav_err:
                 local_req(f"/api/tasks/{tid}/site/../../hub.py", raw=True)
             self.assertEqual(trav_err.exception.code, 400)
+            trav_err.exception.close()
 
             # 3. Remote Companion Listener + QR SVG + Token Auth + Remote Settings Lockout
             rem = local_req("/api/remote", {"enabled": True, "port": 0})
@@ -986,6 +988,7 @@ class V13FeaturesTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as unauth_err:
                 urllib.request.urlopen(f"http://127.0.0.1:{rport}/api/state", timeout=5)
             self.assertEqual(unauth_err.exception.code, 403)
+            unauth_err.exception.close()
 
             # Authenticated remote request can read state, but CANNOT read /api/remote or alter /api/settings!
             auth_req = urllib.request.Request(
@@ -1006,12 +1009,14 @@ class V13FeaturesTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as lock_err:
                     urllib.request.urlopen(req_locked, timeout=5)
                 self.assertEqual(lock_err.exception.code, 403)
+                lock_err.exception.close()
 
             # Rotating token immediately revokes the previous token
             local_req("/api/remote", {"enabled": True, "port": rport, "rotate_token": True})
             with self.assertRaises(urllib.error.HTTPError) as rot_err:
                 urllib.request.urlopen(auth_req, timeout=5)
             self.assertEqual(rot_err.exception.code, 403)
+            rot_err.exception.close()
 
             # Turn off remote companion
             off = local_req("/api/remote", {"enabled": False, "port": rport})

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Configure git identity for isolated worktree tests
+        run: |
+          git config --global user.name "CI Test"
+          git config --global user.email "ci@localhost"
+      - name: Verify frontend single-file JS syntax
+        run: |
+          python3 -c 'import pathlib,re,subprocess,tempfile; s=pathlib.Path("static/index.html").read_text(encoding="utf-8"); js=re.findall(r"<script>(.*)</script>",s,re.S)[-1]; f=tempfile.NamedTemporaryFile("w",suffix=".js",delete=False); f.write(js); f.close(); subprocess.run(["node","--check",f.name],check=True)'
+      - name: Run full offline unit & HTTP smoke test suite
+        run: |
+          python3 -W default -m unittest discover -s tests -v

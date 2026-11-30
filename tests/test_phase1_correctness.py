@@ -1,0 +1,474 @@
+"""Phase 1 delivery correctness regression suite (offline, stdlib only)."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from adapters import Adapter, Result
+from hub import Handler, Hub
+
+FAKE = str(Path(__file__).resolve().parent / "fake_agent.py")
+
+
+class Phase1CorrectnessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.dev_root = self.root / "projects"
+        self.dev_root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_hub(self, name: str, agent_names=("claude", "codex")) -> Hub:
+        ads = {n: Adapter(n, [sys.executable, FAKE], timeout=15) for n in agent_names}
+        hub = Hub(self.root / name, ads, start_scheduler=False)
+        hub.dev_root = self.dev_root
+        return hub
+
+    @staticmethod
+    def _drain(hub: Hub, tid: str, max_steps: int = 15):
+        for _ in range(max_steps):
+            row = hub.db.execute(
+                "SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if not row:
+                break
+            hub._execute(row[0])
+
+    @staticmethod
+    def _task(hub: Hub, tid: str) -> dict:
+        snap = hub.snapshot(tid)
+        return next(t for t in snap["tasks"] if t["id"] == tid)
+
+    # 1. 修复后通过
+    def test_1_autofix_heals_and_passes_allows_clean_merge(self):
+        proj = self.dev_root / "heal_ok"
+        proj.mkdir()
+        (proj / "calc.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+        hub = self._make_hub("h1", ("codex",))
+        calls = [0]
+
+        def run_codex(prompt, workdir, **kw):
+            calls[0] += 1
+            pdir = kw["project_dir"]
+            if calls[0] == 1:
+                (pdir / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+                return Result("done", "初版完成", "", 0.02)
+            (pdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            return Result("done", "已修复 add 逻辑", "", 0.02)
+
+        hub.adapters["codex"].run = run_codex
+        try:
+            tid = hub.create_task(
+                "修复后通过",
+                "实现 add(2, 3) == 5",
+                ["codex"],
+                "pipeline",
+                project_dir=str(proj),
+                use_worktree=True,
+                verify_cmd=f"{sys.executable} -c 'import calc; assert calc.add(2, 3) == 5'",
+            )
+            self._drain(hub, tid)
+            snap = hub.snapshot(tid)
+            t = self._task(hub, tid)
+            self.assertEqual(t["status"], "done")
+            self.assertEqual(calls[0], 2)
+            last_vr = json.loads(snap["messages"][-1]["verify_result"])
+            self.assertTrue(last_vr["passed"])
+            self.assertEqual(last_vr["attempt"], 2)
+            gi = hub.task_git(tid)
+            self.assertTrue(gi["can_merge"])
+            self.assertFalse(gi["can_force_merge"])
+            merged = hub.task_git_action(tid, {"action": "merge"})
+            self.assertEqual(merged["merge_status"], "merged")
+        finally:
+            hub.close()
+
+    # 2. 修复次数耗尽仍失败（覆盖 Pipeline + Leader + 重试验收 + 继续修复 + 合并拦截）
+    def test_2_autofix_exhausted_blocks_pipeline_and_leader_and_merge(self):
+        proj = self.dev_root / "exhaust_pipe"
+        proj.mkdir()
+        (proj / "svc.py").write_text("VAL = 0\n", encoding="utf-8")
+        hub = self._make_hub("h2", ("claude", "codex"))
+
+        def broken_codex(prompt, workdir, **kw):
+            (kw["project_dir"] / "svc.py").write_text("VAL = -1\n", encoding="utf-8")
+            return Result("done", "自称已完成", "", 0.02)
+
+        hub.adapters["codex"].run = broken_codex
+        try:
+            # 2a. Pipeline mode: codex -> claude MUST stop at codex step after 3 attempts (initial + 2 autofix)
+            tid_p = hub.create_task(
+                "流水线门禁阻断",
+                "VAL 必须等于 42",
+                ["codex", "claude"],
+                "pipeline",
+                project_dir=str(proj),
+                use_worktree=True,
+                verify_cmd=f"{sys.executable} -c 'import svc, sys; sys.exit(0 if svc.VAL == 42 else 7)'",
+            )
+            self._drain(hub, tid_p)
+            snap_p = hub.snapshot(tid_p)
+            tp = self._task(hub, tid_p)
+            self.assertEqual(tp["status"], "waiting_user")
+            self.assertEqual(tp["pending_kind"], "verify_failed")
+            # Second pipeline agent (claude) must NOT have been invoked!
+            self.assertFalse(any(m["to_agent"] == "claude" for m in snap_p["messages"]))
+
+            pend_m = next(m for m in snap_p["messages"] if m["id"] == tp["pending_mid"])
+            vr = json.loads(pend_m["verify_result"])
+            self.assertFalse(vr["passed"])
+            self.assertEqual(vr["exit_code"], 7)
+            self.assertEqual(vr["attempt"], 3)
+            self.assertTrue(vr["autofix_exhausted"])
+
+            # Approving as normal pass MUST be rejected; clean 1-click merge MUST be blocked!
+            with self.assertRaises(ValueError):
+                hub.step_action(tid_p, "approve", "")
+            self.assertFalse(hub.task_git(tid_p)["can_merge"])
+            with self.assertRaises(ValueError):
+                hub.task_git_action(tid_p, {"action": "merge"})
+
+            # Reverify while still broken keeps task in verify_failed with attempt=4
+            rv1 = hub.step_action(tid_p, "reverify", "")
+            self.assertFalse(rv1["passed"])
+            self.assertEqual(rv1["verify"]["attempt"], 4)
+            self.assertEqual(self._task(hub, tid_p)["pending_kind"], "verify_failed")
+
+            # Continue fixing (redo) with fixed codex + claude finishes cleanly
+            hub.adapters["codex"].run = lambda p, w, **kw: (
+                (kw["project_dir"] / "svc.py").write_text("VAL = 42\n", encoding="utf-8"),
+                Result("done", "已改为 42", "", 0.02),
+            )[1]
+            hub.adapters["claude"].run = lambda p, w, **kw: Result("done", "复核完毕", "", 0.02)
+            hub.step_action(tid_p, "redo", "把 VAL 改成 42")
+            self._drain(hub, tid_p)
+            self.assertEqual(self._task(hub, tid_p)["status"], "done")
+
+            # 2b. Leader mode: subtask MUST pause at verify_failed before Leader review!
+            proj_l = self.dev_root / "exhaust_leader"
+            proj_l.mkdir()
+            (proj_l / "mod.py").write_text("OK = False\n", encoding="utf-8")
+            hub.adapters["claude"].run = lambda p, w, **kw: Result(
+                "done",
+                '拆解计划\n```json\n{"subtasks":[{"title":"实现 mod.py","agent":"codex","instructions":"改 OK=True","acceptance":"门禁通过"}]}\n```',
+                "",
+                0.02,
+            )
+            hub.adapters["codex"].run = lambda p, w, **kw: (
+                (kw["project_dir"] / "mod.py").write_text("OK = False\n", encoding="utf-8"),
+                Result("done", "做完了", "", 0.02),
+            )[1]
+            tid_l = hub.create_task(
+                "Leader门禁阻断",
+                "实现 mod.OK == True",
+                ["claude", "codex"],
+                "leader",
+                leader="claude",
+                confirm_steps=False,
+                project_dir=str(proj_l),
+                use_worktree=True,
+                verify_cmd=f"{sys.executable} -c 'import mod; assert mod.OK is True'",
+            )
+            self._drain(hub, tid_l)
+            tl = self._task(hub, tid_l)
+            self.assertEqual(tl["status"], "waiting_user")
+            self.assertEqual(tl["pending_kind"], "verify_failed")
+            plan = json.loads(tl["plan"])["subtasks"]
+            self.assertEqual(plan[0]["status"], "verify_failed")
+        finally:
+            hub.close()
+
+    # 3. 未配置门禁
+    def test_3_no_verify_cmd_configured_runs_unblocked(self):
+        proj = self.dev_root / "no_gate"
+        proj.mkdir()
+        (proj / "note.md").write_text("# init\n", encoding="utf-8")
+        hub = self._make_hub("h3", ("codex",))
+        hub.adapters["codex"].run = lambda p, w, **kw: (
+            (kw["project_dir"] / "note.md").write_text("# updated\n", encoding="utf-8"),
+            Result("done", "更新完毕", "", 0.02),
+        )[1]
+        try:
+            tid = hub.create_task("无门禁正常交付", "更新文档", ["codex"], "pipeline", project_dir=str(proj), use_worktree=True)
+            self._drain(hub, tid)
+            t = self._task(hub, tid)
+            self.assertEqual(t["status"], "done")
+            gi = hub.task_git(tid)
+            self.assertFalse(gi["verify_gate"]["configured"])
+            self.assertTrue(gi["can_merge"])
+        finally:
+            hub.close()
+
+    # 4. 所有 PK 方案门禁失败 + 裁判收到有界真实 Diff 与截断提示 + 暂无合格方案
+    def test_4_arena_all_contenders_fail_gate_shows_no_qualified_and_blocks_merge(self):
+        proj = self.dev_root / "arena_all_fail"
+        proj.mkdir()
+        (proj / "engine.py").write_text("def run():\n    return 0\n", encoding="utf-8")
+        hub = self._make_hub("h4", ("claude", "codex"))
+        judge_prompts: list[str] = []
+
+        def run_contender(name):
+            def _fn(prompt, workdir, **kw):
+                if "你是本场【同题竞技场】的裁判" in prompt:
+                    judge_prompts.append(prompt)
+                    # Even if a buggy judge tries to recommend claude, platform must enforce 暂无合格方案!
+                    return Result("done", "推荐方案：claude\n| 参赛者 | 正确性 | 需求覆盖 | 测试结果 | 回归风险 |\n|---|---|---|---|---|\n| claude | 差 | 一半 | 失败 | 高 |", "", 0.02)
+                pdir = kw["project_dir"]
+                # Write a large file so Diff truncation marker is exercised
+                big_lines = "\n".join(f"LINE_{i} = '{name}_{'x' * 80}'" for i in range(140))
+                (pdir / "engine.py").write_text(f"def run():\n    return -1\n{big_lines}\n", encoding="utf-8")
+                return Result("done", f"{name} 声称全部测试通过！", "", 0.02)
+            return _fn
+
+        hub.adapters["claude"].run = run_contender("claude")
+        hub.adapters["codex"].run = run_contender("codex")
+        try:
+            tid = hub.create_task(
+                "竞技场全员门禁失败",
+                "实现 engine.run() == 1",
+                ["claude", "codex"],
+                "arena",
+                leader="claude",
+                project_dir=str(proj),
+                verify_cmd=f"{sys.executable} -c 'import engine, sys; sys.exit(0 if engine.run() == 1 else 3)'",
+            )
+            self._drain(hub, tid, max_steps=20)
+            self.assertTrue(judge_prompts)
+            jp = judge_prompts[-1]
+            # Judge prompt MUST contain real Unified Diff, explicit truncation notice, and fixed 4 dimensions
+            self.assertIn("```diff", jp)
+            self.assertIn("Git Diff已截断", jp)
+            self.assertIn("| 参赛者 | 正确性 | 需求覆盖 | 测试结果 | 回归风险 |", jp)
+            self.assertIn("推荐方案：暂无合格方案", jp)
+
+            t = self._task(hub, tid)
+            self.assertEqual(t["status"], "waiting_user")
+            meta = json.loads(t["arena_meta"])
+            self.assertTrue(meta["no_qualified"])
+            self.assertEqual(meta["recommended"], "")
+            self.assertEqual(meta["slots"]["claude"]["status"], "verify_failed")
+            self.assertEqual(meta["slots"]["codex"]["status"], "verify_failed")
+
+            # Normal recommend or normal answer adoption MUST fail!
+            with self.assertRaises(ValueError):
+                hub.step_action(tid, "recommend", "")
+            with self.assertRaises(ValueError):
+                hub.step_action(tid, "answer", "codex")
+            # Force pass without reason MUST fail!
+            with self.assertRaises(ValueError):
+                hub.step_action(tid, "force_pass", "", target_agent="codex")
+
+            # Force pass WITH explicit reason succeeds, marks merged_unverified, and records AI vs User difference
+            hub.step_action(tid, "force_pass", "仅取骨架代码后续手工补修", target_agent="codex")
+            t_after = self._task(hub, tid)
+            self.assertEqual(t_after["status"], "done")
+            self.assertEqual(t_after["merge_status"], "merged_unverified")
+            meta_after = json.loads(t_after["arena_meta"])
+            self.assertEqual(meta_after["ai_recommended"], "暂无合格方案")
+            self.assertEqual(meta_after["winner"], "codex")
+            self.assertTrue(meta_after["user_overrode_ai"])
+            self.assertEqual(meta_after["manual_override"]["exit_code"], 3)
+        finally:
+            hub.close()
+
+    # 5. 裁判输出格式异常 & 用户选择不同于 AI 推荐时的审计记录
+    def test_5_arena_malformed_judge_output_and_ai_vs_user_choice_tracking(self):
+        proj = self.dev_root / "arena_judge_fmt"
+        proj.mkdir()
+        (proj / "ok.py").write_text("X = 1\n", encoding="utf-8")
+        hub = self._make_hub("h5", ("claude", "codex"))
+
+        def worker_or_bad_judge(name):
+            def _fn(prompt, workdir, **kw):
+                if "你是本场【同题竞技场】的裁判" in prompt:
+                    # Malformed: no 推荐方案 line at all!
+                    return Result("done", "两位写得都不错，各有千秋，请自行决定。", "", 0.02)
+                (kw["project_dir"] / "ok.py").write_text(f"X = '{name}'\n", encoding="utf-8")
+                return Result("done", f"{name} 完成", "", 0.02)
+            return _fn
+
+        hub.adapters["claude"].run = worker_or_bad_judge("claude")
+        hub.adapters["codex"].run = worker_or_bad_judge("codex")
+        try:
+            tid = hub.create_task("裁判格式异常测试", "修改 ok.py", ["claude", "codex"], "arena", leader="claude", project_dir=str(proj))
+            self._drain(hub, tid)
+            t = self._task(hub, tid)
+            meta = json.loads(t["arena_meta"])
+            # Must NOT fabricate contenders[0] when judge format was broken!
+            self.assertEqual(meta["recommended"], "")
+            self.assertTrue(meta["judge_parse_error"])
+            with self.assertRaises(ValueError):
+                hub.step_action(tid, "recommend", "")
+
+            hub.step_action(tid, "answer", "codex")
+            meta_done = json.loads(self._task(hub, tid)["arena_meta"])
+            self.assertEqual(meta_done["winner"], "codex")
+            self.assertEqual(meta_done["ai_recommended"], "裁判格式未识别")
+            self.assertTrue(meta_done["user_overrode_ai"])
+
+            # Sub-case 5b: Judge validly recommends claude, user picks codex -> user_overrode_ai = True
+            proj2 = self.dev_root / "arena_diff_choice"
+            proj2.mkdir()
+            (proj2 / "ok.py").write_text("X = 0\n", encoding="utf-8")
+            hub.adapters["claude"].run = lambda p, w, **kw: (
+                Result("done", "推荐方案：claude\n对比表略", "", 0.02)
+                if "你是本场【同题竞技场】的裁判" in p
+                else ((kw["project_dir"] / "ok.py").write_text("X = 1\n", encoding="utf-8"), Result("done", "claude ok", "", 0.02))[1]
+            )
+            tid2 = hub.create_task("采纳不同于AI推荐", "修改 ok.py", ["claude", "codex"], "arena", leader="claude", project_dir=str(proj2))
+            self._drain(hub, tid2)
+            self.assertEqual(json.loads(self._task(hub, tid2)["arena_meta"])["recommended"], "claude")
+            hub.step_action(tid2, "answer", "codex")
+            m2 = json.loads(self._task(hub, tid2)["arena_meta"])
+            self.assertEqual(m2["ai_recommended"], "claude")
+            self.assertEqual(m2["winner"], "codex")
+            self.assertTrue(m2["user_overrode_ai"])
+        finally:
+            hub.close()
+
+    # 6. 用户人工放行（保留退出码/尝试次数/放行原因，报告禁伪造通过，且拦截无警告直接合并）
+    def test_6_manual_force_pass_requires_reason_records_audit_and_blocks_clean_merge(self):
+        proj = self.dev_root / "manual_override_proj"
+        proj.mkdir()
+        (proj / "db.py").write_text("CONN = False\n", encoding="utf-8")
+        hub = self._make_hub("h6", ("claude", "codex"))
+        review_prompts: list[str] = []
+
+        def claude_leader(prompt, workdir, **kw):
+            if "现在做第一步：拆分计划" in prompt:
+                return Result(
+                    "done",
+                    '```json\n{"subtasks":[{"title":"编写连接层","agent":"codex","instructions":"写 db.py","acceptance":"结构正确"}]}\n```',
+                    "",
+                    0.02,
+                )
+            if "现在验收子任务" in prompt:
+                review_prompts.append(prompt)
+                return Result("done", "验收：通过\n代码静态结构已核对（注：门禁由人工放行）。", "", 0.02)
+            return Result("done", "## 交付物\n- db.py\n## 未验证 / 风险\n- 门禁未通过，由人工放行", "", 0.02)
+
+        hub.adapters["claude"].run = claude_leader
+        hub.adapters["codex"].run = lambda p, w, **kw: (
+            (kw["project_dir"] / "db.py").write_text("CONN = 'needs_live_pg'\n", encoding="utf-8"),
+            Result("done", "已完成连接层代码", "", 0.02),
+        )[1]
+        try:
+            tid = hub.create_task(
+                "人工放行审计闭环",
+                "编写 db.py",
+                ["claude", "codex"],
+                "leader",
+                leader="claude",
+                confirm_steps=False,
+                project_dir=str(proj),
+                use_worktree=True,
+                verify_cmd=f"{sys.executable} -c 'import sys; print(\"PG offline\"); sys.exit(9)'",
+            )
+            self._drain(hub, tid)
+            t_wait = self._task(hub, tid)
+            self.assertEqual(t_wait["pending_kind"], "verify_failed")
+
+            # Empty reason MUST be rejected
+            with self.assertRaises(ValueError):
+                hub.step_action(tid, "force_pass", "   ")
+
+            # Explicit reason records override and resumes Leader review with warning
+            hub.step_action(tid, "force_pass", "本地未启动 PostgreSQL 实例，仅放行静态代码")
+            self._drain(hub, tid)
+            self.assertTrue(review_prompts)
+            self.assertIn("已由用户带警告人工放行", review_prompts[-1])
+            self.assertIn("不得写成测试通过", review_prompts[-1])
+
+            t_done = self._task(hub, tid)
+            self.assertEqual(t_done["status"], "done")
+            plan_done = json.loads(t_done["plan"])["subtasks"]
+            self.assertTrue(plan_done[0]["verify_overridden"])
+
+            # Even though task status is done, clean 1-click merge MUST STILL BE BLOCKED!
+            gi = hub.task_git(tid)
+            self.assertFalse(gi["can_merge"])
+            self.assertTrue(gi["can_force_merge"])
+            self.assertTrue(gi["verify_gate"]["failed"])
+            self.assertTrue(gi["verify_gate"]["overridden"])
+            with self.assertRaises(ValueError):
+                hub.task_git_action(tid, {"action": "merge"})
+
+            # Force merge records merged_unverified
+            fm = hub.task_git_action(tid, {"action": "merge", "force": True, "reason": "确认离线合并"})
+            self.assertEqual(fm["merge_status"], "merged_unverified")
+            self.assertEqual(self._task(hub, tid)["merge_status"], "merged_unverified")
+        finally:
+            hub.close()
+
+    # 7. HTTP/UI 冒烟测试（验证前端页面服务及 HTTP 门禁拦截状态码）
+    def test_7_http_smoke_ui_and_gate_endpoints(self):
+        proj = self.dev_root / "http_smoke_proj"
+        proj.mkdir()
+        (proj / "app.py").write_text("READY = False\n", encoding="utf-8")
+        hub = self._make_hub("h7", ("codex",))
+        hub.adapters["codex"].run = lambda p, w, **kw: (
+            (kw["project_dir"] / "app.py").write_text("READY = False\n", encoding="utf-8"),
+            Result("done", "已提交", "", 0.02),
+        )[1]
+        H = type("SmokeHandler", (Handler,), {"hub": hub, "log_message": lambda *a: None})
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            with urllib.request.urlopen(f"{base}/") as resp:
+                html = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("verifyFailedPanel", html)
+                self.assertIn("暂无合格方案", html)
+            tid = hub.create_task(
+                "HTTP门禁冒烟",
+                "验证接口拦截",
+                ["codex"],
+                "pipeline",
+                project_dir=str(proj),
+                use_worktree=True,
+                verify_cmd=f"{sys.executable} -c 'import sys; sys.exit(5)'",
+            )
+            self._drain(hub, tid)
+            # Unforced merge over HTTP MUST return 400
+            req_merge = urllib.request.Request(
+                f"{base}/api/tasks/{tid}/git",
+                data=json.dumps({"action": "merge"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_merge)
+            try:
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                ctx.exception.close()
+            # Force pass over HTTP WITH reason returns 200
+            req_fp = urllib.request.Request(
+                f"{base}/api/tasks/{tid}/step",
+                data=json.dumps({"action": "force_pass", "content": "冒烟测试人工放行"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_fp) as r_fp:
+                self.assertEqual(r_fp.status, 200)
+                self.assertEqual(self._task(hub, tid)["status"], "done")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            hub.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
