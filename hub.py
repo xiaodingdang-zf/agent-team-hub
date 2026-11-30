@@ -1333,15 +1333,24 @@ class Hub:
                     if sess:
                         kwargs["session_id"] = sess
             if project_dir: git_snapshot(project_dir, f"[hub] {task['title'][:50]} · 第 {(m['step_index'] or 0) + 1} 步 {name} 开始前")
+            pre_step_tree = git_ops.worktree_fingerprint(project_dir) if (project_dir and task["verify_cmd"] and (m["kind"] or "") == "chat") else ""
             result = self.adapters[name].run(prompt, workdir, **kwargs)
             artifact = workdir / f"{mid}.txt"
             artifact.write_text(result.output, encoding="utf-8")
             verify_info = None
-            is_work_step = task["mode"] in ("pipeline", "relay") or (m["kind"] or "") in ("work", "arena_work")
-            if result.status == "done" and project_dir and task["verify_cmd"] and is_work_step:
-                if self._toolless(name) and (result.output or "").strip() and (m["kind"] or "") == "arena_work":
+            kind_str = m["kind"] or ""
+            if result.status == "done" and project_dir and self._toolless(name) and (result.output or "").strip():
+                if kind_str == "arena_work":
                     try: (Path(project_dir) / f"{name}-方案.md").write_text(result.output, encoding="utf-8")
                     except OSError: pass
+                elif kind_str == "work":
+                    plan_tmp = self._plan_of(task)
+                    if 0 <= m["sub_index"] < len(plan_tmp):
+                        try: (Path(project_dir) / self._deliverable_name(plan_tmp[m["sub_index"]], m["sub_index"])).write_text(result.output, encoding="utf-8")
+                        except OSError: pass
+            chat_touched_code = bool(pre_step_tree and git_ops.worktree_fingerprint(project_dir) != pre_step_tree)
+            is_work_step = task["mode"] in ("pipeline", "relay") or kind_str in ("work", "arena_work") or chat_touched_code
+            if result.status == "done" and project_dir and task["verify_cmd"] and is_work_step:
                 verify_info = git_ops.run_verify_command(task["verify_cmd"], project_dir, timeout=120)
                 with self.lock:
                     if (m["kind"] or "") == "work":
@@ -1521,21 +1530,54 @@ class Hub:
             return vr
         return None
 
-    def _task_verify_gate_info(self, task, arena_agent: str = "") -> dict:
-        """Return objective verify_cmd gate status for a task (or specific Arena contender)."""
+    def _arena_contender_exec_done(self, task_id: str, agent: str, slot: dict | None = None) -> tuple[bool, str]:
+        """Verify that an Arena contender genuinely finished Agent execution (status=='done'), not failed/cancelled/running."""
+        if not agent:
+            return False, "missing"
+        row = self.db.execute(
+            "SELECT status FROM messages WHERE task_id=? AND kind='arena_work' AND to_agent=? ORDER BY rowid DESC LIMIT 1",
+            (task_id, agent),
+        ).fetchone()
+        msg_st = (row["status"] if row else "") or ""
+        slot_st = str((slot or {}).get("status") or "")
+        if msg_st != "done":
+            return False, (slot_st if slot_st and slot_st not in ("done", "verify_failed", "verify_stale") else (msg_st or "missing"))
+        if slot_st not in ("done", "verify_failed", "verify_stale"):
+            return False, (slot_st or "missing")
+        return True, "done"
+
+    def _task_verify_gate_info(self, task, arena_agent: str = "", arena_meta: dict | None = None) -> dict:
+        """Return objective verify_cmd gate status (including code-snapshot staleness) for a task or Arena contender."""
         cmd = (task["verify_cmd"] or "").strip() if task else ""
         if not cmd:
-            return {"configured": False, "passed": None, "failed": False, "overridden": False, "exit_code": None, "attempts": 0, "command": "", "override_reason": ""}
+            return {
+                "configured": False,
+                "passed": None,
+                "failed": False,
+                "stale": False,
+                "overridden": False,
+                "exit_code": None,
+                "attempts": 0,
+                "command": "",
+                "override_reason": "",
+                "stale_reason": "",
+            }
         mode = task["mode"]
         tid = task["id"]
         vrs: list[dict] = []
+        target_dir = ""
+        is_merged = False
+        reverify_superseded = False
         if mode == "arena":
-            meta = self._arena_of(task)
+            meta = arena_meta if arena_meta is not None else self._arena_of(task)
             slots = meta.get("slots") or {}
             pick = arena_agent or meta.get("winner") or meta.get("recommended") or next(iter(slots), "")
-            slot_v = (slots.get(pick) or {}).get("verify")
+            slot = slots.get(pick) or {}
+            target_dir = slot.get("worktree_dir") or task["project_dir"] or ""
+            is_merged = (task["merge_status"] in ("merged", "merged_unverified")) and (meta.get("winner") == pick)
+            slot_v = slot.get("verify")
             if isinstance(slot_v, dict) and slot_v.get("ran"):
-                vrs.append(slot_v)
+                vrs.append(dict(slot_v))
             else:
                 row = self.db.execute(
                     "SELECT verify_result FROM messages WHERE task_id=? AND kind='arena_work' AND to_agent=? AND verify_result!='' ORDER BY rowid DESC LIMIT 1",
@@ -1544,35 +1586,113 @@ class Hub:
                 if row:
                     try: vrs.append(json.loads(row["verify_result"]))
                     except ValueError: pass
-            if meta.get("manual_override") and vrs and not vrs[-1].get("manual_override"):
+            if meta.get("manual_override") and meta.get("winner") in ("", pick) and vrs and not vrs[-1].get("manual_override"):
                 vrs[-1] = {**vrs[-1], "manual_override": meta["manual_override"]}
-        elif mode == "leader":
-            plan = self._plan_of(task)
-            for idx in range(len(plan)):
-                row = self.db.execute(
-                    "SELECT verify_result FROM messages WHERE task_id=? AND kind='work' AND sub_index=? AND verify_result!='' ORDER BY rowid DESC LIMIT 1",
-                    (tid, idx),
-                ).fetchone()
-                if row:
-                    try: vrs.append(json.loads(row["verify_result"]))
-                    except ValueError: pass
         else:
-            rows = self.db.execute(
-                "SELECT step_index, verify_result FROM messages WHERE task_id=? AND verify_result!='' AND to_agent!='' ORDER BY rowid",
+            target_dir = task["worktree_dir"] or task["project_dir"] or ""
+            is_merged = task["merge_status"] in ("merged", "merged_unverified")
+            rev_row = self.db.execute(
+                "SELECT rowid, verify_result FROM messages WHERE task_id=? AND kind='reverify' AND verify_result!='' ORDER BY rowid DESC LIMIT 1",
                 (tid,),
-            ).fetchall()
-            by_step: dict[int, dict] = {}
-            for r in rows:
-                try: by_step[int(r["step_index"] or 0)] = json.loads(r["verify_result"])
-                except ValueError: pass
-            vrs = [by_step[k] for k in sorted(by_step)]
+            ).fetchone()
+            max_work_rowid = (
+                self.db.execute(
+                    "SELECT coalesce(max(rowid), 0) FROM messages WHERE task_id=? AND to_agent!='' AND verify_result!=''",
+                    (tid,),
+                ).fetchone()[0]
+                or 0
+            )
+            if rev_row and int(rev_row["rowid"]) > int(max_work_rowid):
+                try:
+                    vrs = [json.loads(rev_row["verify_result"])]
+                    reverify_superseded = True
+                except ValueError:
+                    vrs = []
+            if not reverify_superseded:
+                if mode == "leader":
+                    plan = self._plan_of(task)
+                    for idx in range(len(plan)):
+                        row = self.db.execute(
+                            "SELECT verify_result FROM messages WHERE task_id=? AND kind='work' AND sub_index=? AND verify_result!='' ORDER BY rowid DESC LIMIT 1",
+                            (tid, idx),
+                        ).fetchone()
+                        if row:
+                            try: vrs.append(json.loads(row["verify_result"]))
+                            except ValueError: pass
+                    for crow in self.db.execute(
+                        "SELECT verify_result FROM messages WHERE task_id=? AND kind='chat' AND verify_result!='' ORDER BY rowid",
+                        (tid,),
+                    ):
+                        try: vrs.append(json.loads(crow["verify_result"]))
+                        except ValueError: pass
+                else:
+                    rows = self.db.execute(
+                        "SELECT step_index, verify_result FROM messages WHERE task_id=? AND verify_result!='' AND to_agent!='' ORDER BY rowid",
+                        (tid,),
+                    ).fetchall()
+                    by_step: dict[int, dict] = {}
+                    for r in rows:
+                        try: by_step[int(r["step_index"] or 0)] = json.loads(r["verify_result"])
+                        except ValueError: pass
+                    vrs = [by_step[k] for k in sorted(by_step)]
 
         if not vrs:
-            return {"configured": True, "passed": False, "failed": True, "overridden": False, "exit_code": -1, "attempts": 0, "command": cmd, "override_reason": ""}
-        failed_vrs = [v for v in vrs if not v.get("passed")]
+            return {
+                "configured": True,
+                "passed": False,
+                "failed": True,
+                "stale": False,
+                "overridden": False,
+                "exit_code": -1,
+                "attempts": 0,
+                "command": cmd,
+                "override_reason": "",
+                "stale_reason": "",
+            }
+
+        latest_vr = vrs[-1]
         max_att = max(int(v.get("attempt") or 1) for v in vrs)
+        stale = False
+        stale_reason = ""
+        if not is_merged and target_dir:
+            cur_tree = git_ops.worktree_fingerprint(target_dir) if Path(target_dir).is_dir() else ""
+            ver_tree = str(latest_vr.get("tree_sha") or "")
+            ver_cmd = str(latest_vr.get("command") or "").strip()
+            if ver_cmd and ver_cmd != cmd:
+                stale = True
+                stale_reason = "验收门禁命令已变更，原验收记录已过期，需要重新验收"
+            elif not cur_tree or not ver_tree or cur_tree != ver_tree:
+                stale = True
+                stale_reason = "工作区代码在上次验收后已发生变更，原验收结果已过期，需要重新验收"
+
+        if stale:
+            return {
+                "configured": True,
+                "passed": False,
+                "failed": True,
+                "stale": True,
+                "overridden": False,
+                "exit_code": latest_vr.get("exit_code"),
+                "attempts": max_att,
+                "command": cmd,
+                "override_reason": "",
+                "stale_reason": stale_reason,
+            }
+
+        failed_vrs = [v for v in vrs if not v.get("passed")]
         if not failed_vrs:
-            return {"configured": True, "passed": True, "failed": False, "overridden": False, "exit_code": 0, "attempts": max_att, "command": cmd, "override_reason": ""}
+            return {
+                "configured": True,
+                "passed": True,
+                "failed": False,
+                "stale": False,
+                "overridden": False,
+                "exit_code": 0,
+                "attempts": max_att,
+                "command": cmd,
+                "override_reason": "",
+                "stale_reason": "",
+            }
         all_overridden = all(bool(v.get("manual_override")) for v in failed_vrs)
         last_f = failed_vrs[-1]
         ov_reason = ((last_f.get("manual_override") or {}).get("reason") or "") if isinstance(last_f.get("manual_override"), dict) else ""
@@ -1580,11 +1700,13 @@ class Hub:
             "configured": True,
             "passed": False,
             "failed": True,
+            "stale": False,
             "overridden": all_overridden,
             "exit_code": last_f.get("exit_code"),
             "attempts": max_att,
             "command": cmd,
             "override_reason": ov_reason,
+            "stale_reason": "",
         }
 
     def _after_step(self, task, message, output: str):
@@ -2782,10 +2904,13 @@ class Hub:
         out: list[str] = []
         for c in contenders:
             s = slots.get(c) or {}
-            if s.get("status") != "done":
+            exec_ok, _ = self._arena_contender_exec_done(task["id"], c, s)
+            if not exec_ok or s.get("status") != "done":
                 continue
-            if has_gate and not (s.get("verify") or {}).get("passed"):
-                continue
+            if has_gate:
+                gate = self._task_verify_gate_info(task, c, arena_meta=meta)
+                if not gate.get("passed") or gate.get("stale"):
+                    continue
             out.append(c)
         return out
 
@@ -2963,8 +3088,15 @@ class Hub:
             if not task["verify_cmd"] or not task["project_dir"]:
                 raise ValueError("当前竞技场未配置自动验收命令")
             targets = [target_agent] if target_agent in contenders else list(contenders)
+            parts: list[str] = []
+            ran_any = False
             for c in targets:
                 slot = slots.setdefault(c, {})
+                exec_ok, exec_st = self._arena_contender_exec_done(task["id"], c, slot)
+                if not exec_ok:
+                    parts.append(f"{c}: 未完成执行（{exec_st}，跳过验收）")
+                    continue
+                ran_any = True
                 wdir = slot.get("worktree_dir") or task["project_dir"]
                 vr = git_ops.run_verify_command(task["verify_cmd"], wdir, timeout=120)
                 prev_att = int(((slot.get("verify") or {}).get("attempt")) or 1)
@@ -2972,32 +3104,28 @@ class Hub:
                 if not vr.get("passed"):
                     vr["autofix_exhausted"] = True
                 slot["verify"] = vr
-                if slot.get("status") in ("done", "verify_failed"):
-                    slot["status"] = "done" if vr.get("passed") else "verify_failed"
+                slot["status"] = "done" if vr.get("passed") else "verify_failed"
+                parts.append(f"{c}: {'通过' if vr.get('passed') else '未过'}")
                 last_m = self.db.execute(
                     "SELECT id FROM messages WHERE task_id=? AND kind='arena_work' AND to_agent=? ORDER BY rowid DESC LIMIT 1",
                     (task["id"], c),
                 ).fetchone()
                 if last_m:
                     self.db.execute("UPDATE messages SET verify_result=? WHERE id=?", (json.dumps(vr, ensure_ascii=False), last_m["id"]))
+            if target_agent and not ran_any:
+                raise ValueError(f"选手 {target_agent} 未完成执行，无法对其重新运行验收")
             qualified = self._arena_qualified_contenders(task, meta)
             meta["no_qualified"] = len(qualified) == 0
+            if meta.get("recommended") and meta["recommended"] not in qualified:
+                meta["recommended"] = ""
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 self._save_arena(task["id"], meta)
-                summary = "、".join(f"{c}: {'通过' if (slots[c].get('verify') or {}).get('passed') else '未过'}" for c in targets)
+                summary = "、".join(parts)
                 self.db.execute(
                     "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (uuid.uuid4().hex, task["id"], "自动门禁", "", "", "done", 0, 0, "note", -1, f"🔄 竞技场重试验收结果：{summary}", now()),
                 )
-                if qualified and not meta.get("recommended"):
-                    judge = task["leader"] or contenders[0]
-                    jmid = uuid.uuid4().hex
-                    self.db.execute(
-                        "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (jmid, task["id"], "hub", judge, self._arena_judge_prompt(task, meta), "queued", len(contenders) + 2, len(contenders), "arena_judge", -1),
-                    )
-                    self.db.execute("UPDATE tasks SET status='queued',pending_mid=NULL,pending_kind=NULL WHERE id=?", (task["id"],))
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")
@@ -3012,11 +3140,18 @@ class Hub:
             slot = slots.setdefault(ag, {})
             vr = slot.get("verify") or {}
             err_tail = self._clip(vr.get("output") or "（无输出）", 2500)
+            exec_ok, exec_st = self._arena_contender_exec_done(task["id"], ag, slot)
+            if not exec_ok:
+                reason_hdr = f"\n\n【上轮执行未完成（状态：{exec_st}）· 人工要求重新执行】\n"
+            else:
+                reason_hdr = (
+                    f"\n\n【门禁未通过 · 人工要求继续修复（此前尝试 {vr.get('attempt', 1)} 次，exit {vr.get('exit_code')}）】\n"
+                    + (f"报错输出：\n```\n{err_tail}\n```\n" if vr else "")
+                )
             prompt = (
                 self._arena_work_prompt(task, ag)
-                + f"\n\n【门禁未通过 · 人工要求继续修复（此前尝试 {vr.get('attempt', 1)} 次，exit {vr.get('exit_code')}）】\n"
-                + (f"报错输出：\n```\n{err_tail}\n```\n" if vr else "")
-                + (f"\n补充修复要求：{hint}\n" if hint else "\n请定位并彻底修通验收命令后再汇报。\n")
+                + reason_hdr
+                + (f"\n补充修复要求：{hint}\n" if hint else "\n请定位并完整交付，确保验收通过后再汇报。\n")
             )
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -3039,6 +3174,14 @@ class Hub:
         chosen = target_agent
         if chosen not in contenders:
             raise ValueError(f"请指定要人工放行采纳的参赛选手：{', '.join(contenders)}")
+        exec_ok, exec_st = self._arena_contender_exec_done(task["id"], chosen, slots.get(chosen))
+        if not exec_ok:
+            raise ValueError(
+                f"选手 {chosen} 未完成执行（当前状态：{exec_st}），不能通过「人工放行」采纳；"
+                "人工放行仅适用于已完成交付但验收门禁未通过（或已过期）的方案"
+            )
+        if not (task["verify_cmd"] or "").strip():
+            raise ValueError("当前任务未配置自动验收门禁，无需使用人工放行")
         if not content:
             raise ValueError("人工放行采纳未过门禁方案必须填写明确原因与风险说明")
         self.db.execute("BEGIN IMMEDIATE")
@@ -3071,13 +3214,30 @@ class Hub:
             raise ValueError(f"请选择参赛 AI 之一：{', '.join(contenders)}")
 
         slot = (meta.get("slots") or {}).get(chosen) or {}
-        has_gate = bool((task["verify_cmd"] or "").strip())
-        gate_passed = (slot.get("verify") or {}).get("passed") is True if has_gate else True
+        exec_ok, exec_st = self._arena_contender_exec_done(task["id"], chosen, slot)
+        if not exec_ok:
+            raise ValueError(
+                f"选手 {chosen} 未完成执行（当前状态：{exec_st}），不能作为交付方案采纳或合并"
+            )
+
+        gate = self._task_verify_gate_info(task, chosen)
+        has_gate = bool(gate.get("configured"))
+        gate_passed = (gate.get("passed") is True and not gate.get("stale")) if has_gate else True
+        if not has_gate and slot.get("status") != "done":
+            raise ValueError(f"选手 {chosen} 当前状态为 {slot.get('status')}，不能直接采纳")
         if has_gate and not gate_passed and action != "force_pass":
-            exit_c = (slot.get("verify") or {}).get("exit_code")
+            if gate.get("stale"):
+                raise ValueError(
+                    f"{chosen} 的工作区代码在上次验收通过后已被修改，原验收结果已过期，需要重新验收通过后才能作为合格交付采纳；"
+                    "请先点击「重新验收」，或填写原因执行「人工放行」"
+                )
+            exit_c = gate.get("exit_code")
             raise ValueError(f"{chosen} 的方案未通过自动验收门禁（exit {exit_c}），不能作为合格交付直接采纳合并；请先修复重验，或填写原因执行「人工放行」")
-        if action == "force_pass" and not content:
-            raise ValueError("人工放行必须填写明确原因")
+        if action == "force_pass":
+            if not has_gate:
+                raise ValueError("当前任务未配置验收门禁，无需人工放行")
+            if not content:
+                raise ValueError("人工放行必须填写明确原因")
 
         owner = self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]
         ai_rec_label = ai_rec_id or ("暂无合格方案" if meta.get("no_qualified") else ("裁判格式未识别" if meta.get("judge_parse_error") else "无"))
@@ -3090,8 +3250,9 @@ class Hub:
                 "by": owner,
                 "reason": content,
                 "at": now(),
-                "exit_code": (slot.get("verify") or {}).get("exit_code"),
-                "attempts": int(((slot.get("verify") or {}).get("attempt")) or 1),
+                "exit_code": gate.get("exit_code"),
+                "stale": bool(gate.get("stale")),
+                "attempts": int(gate.get("attempts") or 1),
             }
 
         merge_note = ""
@@ -3389,13 +3550,21 @@ class Hub:
             slots = meta.get("slots") or {}
             pick = agent if agent in slots else (meta.get("winner") or meta.get("recommended") or next(iter(slots), ""))
             slot = slots.get(pick) or {}
-            info = git_ops.inspect_git(task["project_dir"], slot.get("worktree_dir") or "", slot.get("base_commit") or base_sha, slot.get("branch") or "", m_status if meta.get("winner") == pick else "")
+            eff_m_status = m_status if meta.get("winner") == pick else ""
+            info = git_ops.inspect_git(task["project_dir"], slot.get("worktree_dir") or "", slot.get("base_commit") or base_sha, slot.get("branch") or "", eff_m_status)
             with self.lock:
+                exec_ok, exec_st = self._arena_contender_exec_done(task_id, pick, slot)
                 gate = self._task_verify_gate_info(task, pick)
             info["verify_gate"] = gate
-            if gate.get("failed"):
+            info["contender_exec_ok"] = exec_ok
+            info["contender_status"] = slot.get("status") or exec_st
+            info["can_reverify"] = bool(gate.get("configured") and exec_ok and eff_m_status not in ("merged", "merged_unverified"))
+            if not exec_ok:
+                info["can_merge"] = False
+                info["can_force_merge"] = False
+            elif gate.get("failed"):
                 has_changes = bool(info.get("files") or info.get("commits"))
-                info["can_force_merge"] = bool(info.get("mode") == "worktree" and (m_status if meta.get("winner") == pick else "") not in ("merged", "merged_unverified") and has_changes)
+                info["can_force_merge"] = bool(info.get("mode") == "worktree" and eff_m_status not in ("merged", "merged_unverified") and has_changes)
                 info["can_merge"] = False
             else:
                 info["can_force_merge"] = False
@@ -3407,6 +3576,7 @@ class Hub:
         with self.lock:
             gate = self._task_verify_gate_info(task)
         info["verify_gate"] = gate
+        info["can_reverify"] = bool(gate.get("configured") and m_status not in ("merged", "merged_unverified") and task["status"] != "running")
         if gate.get("failed"):
             has_changes = bool(info.get("files") or info.get("commits"))
             info["can_force_merge"] = bool(info.get("mode") == "worktree" and m_status not in ("merged", "merged_unverified") and has_changes)
@@ -3422,7 +3592,7 @@ class Hub:
             task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if not task or not task["project_dir"]:
                 raise ValueError("该任务未开启开发模式")
-            if task["status"] == "running" and action in ("rollback", "merge"):
+            if task["status"] == "running" and action in ("rollback", "merge", "reverify"):
                 raise ValueError("AI 正在运行中，请等当前步骤结束或先取消后再操作")
             meta = self._arena_of(task) if task["mode"] == "arena" else {}
             if task["mode"] == "arena":
@@ -3432,9 +3602,79 @@ class Hub:
                 wt_dir, wt_branch = slot.get("worktree_dir") or "", slot.get("branch") or ""
             else:
                 pick = ""
+                slot = {}
                 wt_dir, wt_branch = task["worktree_dir"], task["worktree_branch"]
             active_dir = wt_dir or task["project_dir"]
             title = task["title"]
+
+        if action == "reverify":
+            cmd = (task["verify_cmd"] or "").strip()
+            if not cmd:
+                raise ValueError("该任务未配置自动验收门禁命令")
+            if task["status"] == "waiting_user" and task["pending_kind"] == "verify_failed":
+                res = self.step_action(task_id, "reverify")
+                with self.lock:
+                    ft = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                    gate = self._task_verify_gate_info(ft)
+                return {**res, "verify_gate": gate}
+            if task["mode"] == "arena" and task["status"] == "waiting_user" and task["pending_kind"] == "arena":
+                res = self.step_action(task_id, "reverify", target_agent=pick)
+                with self.lock:
+                    ft = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                    gate = self._task_verify_gate_info(ft, pick)
+                return {**res, "verify_gate": gate}
+            if task["mode"] == "arena":
+                with self.lock:
+                    exec_ok, exec_st = self._arena_contender_exec_done(task_id, pick, slot)
+                if not exec_ok:
+                    raise ValueError(f"选手 {pick} 未完成执行（当前状态：{exec_st}），无法对其运行验收")
+            vr = git_ops.run_verify_command(cmd, active_dir, timeout=120)
+            with self.lock:
+                fresh_t = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                prev_gate = self._task_verify_gate_info(fresh_t, pick)
+                vr["attempt"] = int(prev_gate.get("attempts") or 0) + 1
+                if not vr.get("passed"):
+                    vr["autofix_exhausted"] = True
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    if fresh_t["mode"] == "arena":
+                        f_meta = self._arena_of(fresh_t)
+                        f_slots = f_meta.setdefault("slots", {})
+                        f_slot = f_slots.setdefault(pick, {})
+                        f_slot["verify"] = vr
+                        f_slot["status"] = "done" if vr.get("passed") else "verify_failed"
+                        if f_meta.get("manual_override") and f_meta.get("winner") in ("", pick):
+                            f_meta.pop("manual_override", None)
+                        last_m = self.db.execute(
+                            "SELECT id FROM messages WHERE task_id=? AND kind='arena_work' AND to_agent=? ORDER BY rowid DESC LIMIT 1",
+                            (task_id, pick),
+                        ).fetchone()
+                        if last_m:
+                            self.db.execute("UPDATE messages SET verify_result=? WHERE id=?", (json.dumps(vr, ensure_ascii=False), last_m["id"]))
+                        qual = self._arena_qualified_contenders(fresh_t, f_meta)
+                        f_meta["no_qualified"] = len(qual) == 0
+                        if f_meta.get("recommended") and f_meta["recommended"] not in qual:
+                            f_meta["recommended"] = ""
+                        self._save_arena(task_id, f_meta)
+                        tag = f"✅ 重新验收通过（{pick}，exit 0，第 {vr['attempt']} 次）" if vr.get("passed") else f"❌ 重新验收未通过（{pick}，exit {vr.get('exit_code')}，第 {vr['attempt']} 次）"
+                        self.db.execute(
+                            "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (uuid.uuid4().hex, task_id, "自动门禁", "", "", "done", 0, 0, "note", -1, tag, now()),
+                        )
+                    else:
+                        tag = f"✅ 重新验收当前工作区代码通过（exit 0，第 {vr['attempt']} 次）" if vr.get("passed") else f"❌ 重新验收当前工作区代码未通过（exit {vr.get('exit_code')}，第 {vr['attempt']} 次）"
+                        self.db.execute(
+                            "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,verify_result,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (uuid.uuid4().hex, task_id, "自动门禁", "", "", "done", 0, 0, "reverify", -1, tag, json.dumps(vr, ensure_ascii=False), now()),
+                        )
+                    self.db.execute("COMMIT")
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
+                updated_t = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                new_gate = self._task_verify_gate_info(updated_t, pick)
+            self._emit_event("refresh", {"task_id": task_id})
+            return {"ok": True, "passed": bool(vr.get("passed")), "verify": vr, "verify_gate": new_gate}
 
         if action == "rollback":
             short = git_ops.rollback_to(active_dir, str(data.get("commit") or ""))
@@ -3446,10 +3686,23 @@ class Hub:
                 raise ValueError("当前任务直接在项目目录运行，无需合并")
             with self.lock:
                 fresh_task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if fresh_task["mode"] == "arena":
+                    f_meta = self._arena_of(fresh_task)
+                    f_slot = (f_meta.get("slots") or {}).get(pick) or {}
+                    exec_ok, exec_st = self._arena_contender_exec_done(task_id, pick, f_slot)
+                    if not exec_ok:
+                        raise ValueError(f"选手 {pick} 未完成执行（当前状态：{exec_st}），不能合并其工作区代码")
                 gate = self._task_verify_gate_info(fresh_task, pick)
             force_merge = bool(data.get("force") is True)
-            force_reason = str(data.get("reason") or gate.get("override_reason") or "").strip()
-            if gate.get("failed"):
+            fallback_reason = "" if gate.get("stale") else (gate.get("override_reason") or "")
+            force_reason = str(data.get("reason") or fallback_reason or "").strip()
+            if gate.get("stale"):
+                if not force_merge or not force_reason:
+                    raise ValueError(
+                        "工作区代码在上次验收通过后已被修改，原验收结果已过期失效，需要重新验收通过后才能作为合格交付合并；"
+                        "请先点击「重新运行验收」，或填写风险原因执行「人工放行合并」"
+                    )
+            elif gate.get("failed"):
                 if not force_merge or not force_reason:
                     raise ValueError(
                         f"当前方案自动验收门禁未通过（exit {gate.get('exit_code')}），不能作为合格交付一键合并；"
@@ -4270,6 +4523,13 @@ class Hub:
                 for t in tasks:
                     if t["id"] == task_id:
                         for n in json.loads(t.get("files") or "[]"): labels[n] = self.display_name(folder / n)
+                        t_row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                        if t_row and t_row["project_dir"]:
+                            t["verify_gate"] = self._task_verify_gate_info(t_row)
+                            if t_row["mode"] == "arena":
+                                am = self._arena_of(t_row)
+                                t["arena_gates"] = {c: self._task_verify_gate_info(t_row, c) for c in (am.get("contenders") or [])}
+                                t["arena_exec_ok"] = {c: self._arena_contender_exec_done(task_id, c, (am.get("slots") or {}).get(c))[0] for c in (am.get("contenders") or [])}
                 file_labels = labels
             else: file_labels = {}
             heartbeat = self.db.execute("SELECT value FROM meta WHERE key='heartbeat'").fetchone()[0]

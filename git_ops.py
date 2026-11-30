@@ -1,12 +1,14 @@
 """Git worktree sandboxes, step diffs, rollback, merge, PR, and deterministic verify gates (stdlib only)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -452,6 +454,53 @@ def cleanup_worktree(project_dir: Path | str, worktree_dir: Path | str):
     shutil.rmtree(wt, ignore_errors=True)
 
 
+def worktree_fingerprint(cwd: Path | str) -> str:
+    """Compute a deterministic content fingerprint of cwd's working tree (tracked + untracked non-ignored files)."""
+    p = Path(cwd)
+    if not p.is_dir():
+        return ""
+    idx_probe = run_git(p, "rev-parse", "--git-path", "index", timeout=10)
+    if idx_probe.returncode == 0 and idx_probe.stdout.strip():
+        real_idx = Path(idx_probe.stdout.strip())
+        if not real_idx.is_absolute():
+            real_idx = (p / real_idx).resolve()
+        try:
+            with tempfile.TemporaryDirectory(prefix="hub_idx_") as td:
+                tmp_idx = Path(td) / "index"
+                if real_idx.is_file():
+                    shutil.copy2(real_idx, tmp_idx)
+                env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_INDEX_FILE": str(tmp_idx)}
+                add_r = subprocess.run(
+                    ["git", "add", "-A"],
+                    cwd=str(p), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=env,
+                )
+                if add_r.returncode == 0:
+                    wt_r = subprocess.run(
+                        ["git", "write-tree"],
+                        cwd=str(p), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=env,
+                    )
+                    if wt_r.returncode == 0 and wt_r.stdout.strip():
+                        return "git-tree:" + wt_r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    h = hashlib.sha256()
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"}
+    for root_dir, dirs, files in os.walk(p):
+        dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(root_dir) / d).is_symlink())
+        for fn in sorted(files):
+            fp = Path(root_dir) / fn
+            if fp.is_symlink():
+                continue
+            rel = fp.relative_to(p).as_posix()
+            try:
+                data = fp.read_bytes()
+            except OSError:
+                continue
+            h.update(f"{rel}:{len(data)}\0".encode("utf-8"))
+            h.update(hashlib.sha256(data).digest())
+    return "fs-sha256:" + h.hexdigest()
+
+
 def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dict:
     """Run a user-configured deterministic verification shell command (e.g. pytest, npm test) safely."""
     cmd = str(command or "").strip()
@@ -480,6 +529,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
             "duration": duration,
             "command": cmd,
             "output": tail.strip(),
+            "tree_sha": worktree_fingerprint(cwd),
         }
     except subprocess.TimeoutExpired:
         if p is not None:
@@ -494,6 +544,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
             "duration": round(time.monotonic() - start, 2),
             "command": cmd,
             "output": f"验收命令执行超时（超过 {timeout}s）",
+            "tree_sha": worktree_fingerprint(cwd),
         }
     except OSError as exc:
         return {
@@ -503,6 +554,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
             "duration": round(time.monotonic() - start, 2),
             "command": cmd,
             "output": f"验收命令启动失败：{type(exc).__name__}",
+            "tree_sha": worktree_fingerprint(cwd),
         }
 
 

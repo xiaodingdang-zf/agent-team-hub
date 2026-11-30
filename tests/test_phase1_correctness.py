@@ -469,6 +469,263 @@ class Phase1CorrectnessTests(unittest.TestCase):
             srv.server_close()
             hub.close()
 
+    # 8. 问题 1 回归（普通任务）：Worktree 通过验收后手工改坏或回滚，旧通过记录立即过期失效；重新验收后恢复正常合并
+    def test_8_stale_verify_invalidated_on_worktree_edit_or_rollback_and_reverify_recovers(self):
+        proj = self.dev_root / "stale_pipe"
+        proj.mkdir()
+        (proj / "calc.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+        hub = self._make_hub("h8", ("codex",))
+        hub.adapters["codex"].run = lambda p, w, **kw: (
+            (kw["project_dir"] / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8"),
+            Result("done", "已完成加法实现", "", 0.02),
+        )[1]
+        try:
+            tid = hub.create_task(
+                "验收过期拦截测试",
+                "实现 add(2, 3) == 5",
+                ["codex"],
+                "pipeline",
+                project_dir=str(proj),
+                use_worktree=True,
+                verify_cmd=f"{sys.executable} -c 'import calc, sys; sys.exit(0 if calc.add(2, 3) == 5 else 4)'",
+            )
+            self._drain(hub, tid)
+            t = self._task(hub, tid)
+            self.assertEqual(t["status"], "done")
+            wt_dir = Path(t["worktree_dir"])
+
+            # Baseline: untouched verified worktree is eligible for clean merge
+            gi_ok = hub.task_git(tid)
+            self.assertTrue(gi_ok["verify_gate"]["passed"])
+            self.assertFalse(gi_ok["verify_gate"]["stale"])
+            self.assertTrue(gi_ok["can_merge"])
+            self.assertTrue(gi_ok["can_reverify"])
+
+            # Repro 1a: Manually break calc.py inside worktree AFTER verify_cmd passed
+            (wt_dir / "calc.py").write_text("def add(a, b):\n    return -999\n", encoding="utf-8")
+            gi_stale = hub.task_git(tid)
+            self.assertFalse(gi_stale["verify_gate"]["passed"])
+            self.assertTrue(gi_stale["verify_gate"]["failed"])
+            self.assertTrue(gi_stale["verify_gate"]["stale"])
+            self.assertIn("需要重新验收", gi_stale["verify_gate"]["stale_reason"])
+            self.assertFalse(gi_stale["can_merge"])
+            self.assertTrue(gi_stale["can_reverify"])
+            self.assertTrue(gi_stale["can_force_merge"])
+            # Task detail snapshot also exposes live stale status for Launchpad UI
+            self.assertTrue(self._task(hub, tid)["verify_gate"]["stale"])
+
+            # Normal merge MUST be blocked!
+            with self.assertRaises(ValueError) as ctx_m:
+                hub.task_git_action(tid, {"action": "merge"})
+            self.assertIn("重新", str(ctx_m.exception))
+
+            # Reverify while still broken records real failure (exit 4) and still blocks merge
+            rv_fail = hub.task_git_action(tid, {"action": "reverify"})
+            self.assertFalse(rv_fail["passed"])
+            self.assertEqual(rv_fail["verify"]["exit_code"], 4)
+            self.assertFalse(rv_fail["verify_gate"]["stale"])
+            self.assertFalse(hub.task_git(tid)["can_merge"])
+
+            # Fix file in worktree and reverify -> passes again!
+            (wt_dir / "calc.py").write_text("def add(a, b):\n    return a + b  # fixed\n", encoding="utf-8")
+            rv_ok = hub.task_git_action(tid, {"action": "reverify"})
+            self.assertTrue(rv_ok["passed"])
+            self.assertTrue(rv_ok["verify_gate"]["passed"])
+            self.assertFalse(rv_ok["verify_gate"]["stale"])
+            self.assertTrue(hub.task_git(tid)["can_merge"])
+
+            # Repro 1b: Git rollback to base_commit also invalidates previous passed verify_result!
+            hub.task_git_action(tid, {"action": "rollback", "commit": gi_ok["base_commit"]})
+            gi_rb = hub.task_git(tid)
+            self.assertTrue(gi_rb["verify_gate"]["stale"])
+            self.assertFalse(gi_rb["verify_gate"]["passed"])
+            self.assertFalse(gi_rb["can_merge"])
+            with self.assertRaises(ValueError):
+                hub.task_git_action(tid, {"action": "merge"})
+
+            # Restore valid implementation, reverify green, and perform normal clean merge
+            (wt_dir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            self.assertTrue(hub.task_git_action(tid, {"action": "reverify"})["passed"])
+            merged = hub.task_git_action(tid, {"action": "merge"})
+            self.assertEqual(merged["merge_status"], "merged")
+            self.assertIn("return a + b", (proj / "calc.py").read_text(encoding="utf-8"))
+        finally:
+            hub.close()
+
+    # 9. 问题 1 回归（竞技场）：选手通过门禁后 Worktree 被篡改，拦截推荐/指定采纳与 Git 合并，重验通过后可正常采纳
+    def test_9_arena_stale_verify_blocks_adoption_and_merge_until_reverified(self):
+        proj = self.dev_root / "stale_arena"
+        proj.mkdir()
+        (proj / "val.py").write_text("V = 0\n", encoding="utf-8")
+        hub = self._make_hub("h9", ("claude", "codex"))
+
+        def contender_fn(name):
+            def _run(prompt, workdir, **kw):
+                if "你是本场【同题竞技场】的裁判" in prompt:
+                    return Result("done", "推荐方案：claude\n| 参赛者 | 正确性 | 需求覆盖 | 测试结果 | 回归风险 |\n|---|---|---|---|---|\n| claude | 优 | 完整 | 通过 | 低 |", "", 0.02)
+                (kw["project_dir"] / "val.py").write_text("V = 10\n", encoding="utf-8")
+                return Result("done", f"{name} 完成 V=10", "", 0.02)
+            return _run
+
+        hub.adapters["claude"].run = contender_fn("claude")
+        hub.adapters["codex"].run = contender_fn("codex")
+        try:
+            tid = hub.create_task(
+                "竞技场验收过期拦截",
+                "实现 val.V == 10",
+                ["claude", "codex"],
+                "arena",
+                leader="claude",
+                project_dir=str(proj),
+                verify_cmd=f"{sys.executable} -c 'import val, sys; sys.exit(0 if val.V == 10 else 6)'",
+            )
+            self._drain(hub, tid)
+            t = self._task(hub, tid)
+            meta = json.loads(t["arena_meta"])
+            self.assertEqual(meta["recommended"], "claude")
+            claude_wt = Path(meta["slots"]["claude"]["worktree_dir"])
+
+            # Break claude's worktree AFTER Judge recommended claude
+            (claude_wt / "val.py").write_text("V = -1\n", encoding="utf-8")
+            gi_c = hub.task_git(tid, "claude")
+            self.assertTrue(gi_c["verify_gate"]["stale"])
+            self.assertFalse(gi_c["verify_gate"]["passed"])
+            self.assertFalse(gi_c["can_merge"])
+
+            # Recommend adoption, explicit answer adoption, and unforced git merge MUST all fail!
+            with self.assertRaises(ValueError) as e1:
+                hub.step_action(tid, "recommend", "")
+            self.assertIn("过期", str(e1.exception))
+            with self.assertRaises(ValueError) as e2:
+                hub.step_action(tid, "answer", "claude")
+            self.assertIn("过期", str(e2.exception))
+            with self.assertRaises(ValueError):
+                hub.task_git_action(tid, {"action": "merge", "agent": "claude"})
+            self.assertEqual(self._task(hub, tid)["status"], "waiting_user")
+
+            # Reverify claude while broken marks claude unqualified
+            rv_bad = hub.step_action(tid, "reverify", target_agent="claude")
+            self.assertNotIn("claude", rv_bad["qualified"])
+            self.assertIn("codex", rv_bad["qualified"])
+
+            # Fix claude's worktree, reverify claude -> passes -> normal adoption succeeds cleanly!
+            (claude_wt / "val.py").write_text("V = 10\n", encoding="utf-8")
+            rv_good = hub.step_action(tid, "reverify", target_agent="claude")
+            self.assertIn("claude", rv_good["qualified"])
+            hub.step_action(tid, "answer", "claude")
+            t_done = self._task(hub, tid)
+            self.assertEqual(t_done["status"], "done")
+            self.assertEqual(t_done["merge_status"], "merged")
+            self.assertEqual((proj / "val.py").read_text(encoding="utf-8"), "V = 10\n")
+        finally:
+            hub.close()
+
+    # 10. 问题 2 回归：严禁普通采纳或人工放行执行失败/取消/运行中的竞技场选手，同时保留正常完成选手的采纳
+    def test_10_arena_rejects_adopting_or_force_passing_failed_cancelled_or_running_contender(self):
+        proj = self.dev_root / "arena_exec_fail"
+        proj.mkdir()
+        (proj / "feature.py").write_text("OK = 0\n", encoding="utf-8")
+        hub = self._make_hub("h10", ("claude", "codex"))
+
+        # 10a. No verify_cmd configured: claude crashes (failed), codex succeeds (done)
+        def claude_fail_worker_but_judge_ok(prompt, workdir, **kw):
+            if "你是本场【同题竞技场】的裁判" in prompt:
+                # Even if Judge erroneously tries to recommend failed claude, platform must ignore & block!
+                return Result("done", "推荐方案：claude\n对比表略", "", 0.02)
+            # Partial dirty write before crashing!
+            (kw["project_dir"] / "feature.py").write_text("OK = 'partial_crash'\n", encoding="utf-8")
+            return Result("failed", "", "Process crashed with SIGABRT", 0.02)
+
+        hub.adapters["claude"].run = claude_fail_worker_but_judge_ok
+        hub.adapters["codex"].run = lambda p, w, **kw: (
+            (kw["project_dir"] / "feature.py").write_text("OK = 1\n", encoding="utf-8"),
+            Result("done", "codex 已完成交付", "", 0.02),
+        )[1]
+        try:
+            tid = hub.create_task(
+                "无门禁失败选手拦截",
+                "将 feature.OK 改为 1",
+                ["claude", "codex"],
+                "arena",
+                leader="claude",
+                project_dir=str(proj),
+            )
+            self._drain(hub, tid)
+            t = self._task(hub, tid)
+            self.assertEqual(t["status"], "waiting_user")
+            meta = json.loads(t["arena_meta"])
+            self.assertEqual(meta["slots"]["claude"]["status"], "failed")
+            self.assertEqual(meta["slots"]["codex"]["status"], "done")
+            self.assertEqual(meta["recommended"], "")
+
+            # Direct step_action("answer", "claude") MUST be rejected!
+            with self.assertRaises(ValueError) as ctx_ans:
+                hub.step_action(tid, "answer", "claude")
+            self.assertIn("未完成执行", str(ctx_ans.exception))
+
+            # Direct force_pass on failed claude MUST also be rejected!
+            with self.assertRaises(ValueError) as ctx_fp:
+                hub.step_action(tid, "force_pass", "试图把执行失败当门禁失败放行", target_agent="claude")
+            self.assertIn("未完成执行", str(ctx_fp.exception))
+
+            # Direct git merge (even with force=True) on failed claude MUST also be rejected!
+            gi_claude = hub.task_git(tid, "claude")
+            self.assertFalse(gi_claude["can_merge"])
+            self.assertFalse(gi_claude["can_force_merge"])
+            with self.assertRaises(ValueError):
+                hub.task_git_action(tid, {"action": "merge", "agent": "claude", "force": True, "reason": "强行合并崩溃代码"})
+
+            # Task must remain waiting_user with untouched main project_dir
+            self.assertEqual(self._task(hub, tid)["status"], "waiting_user")
+            self.assertEqual((proj / "feature.py").read_text(encoding="utf-8"), "OK = 0\n")
+
+            # Normal adoption of codex (who genuinely completed status='done') succeeds cleanly!
+            hub.step_action(tid, "answer", "codex")
+            t_ok = self._task(hub, tid)
+            self.assertEqual(t_ok["status"], "done")
+            self.assertEqual(t_ok["merge_status"], "merged")
+            self.assertEqual(json.loads(t_ok["arena_meta"])["winner"], "codex")
+            self.assertEqual((proj / "feature.py").read_text(encoding="utf-8"), "OK = 1\n")
+
+            # 10b. With verify_cmd configured: claude failed execution (or cancelled/running), codex finished execution but failed gate
+            proj2 = self.dev_root / "arena_exec_vs_gate"
+            proj2.mkdir()
+            (proj2 / "mod.py").write_text("X = 0\n", encoding="utf-8")
+            tid2 = hub.create_task(
+                "区分执行未完成与门禁未过",
+                "修改 mod.X == 99",
+                ["claude", "codex"],
+                "arena",
+                leader="claude",
+                project_dir=str(proj2),
+                verify_cmd=f"{sys.executable} -c 'import mod, sys; sys.exit(0 if mod.X == 99 else 2)'",
+            )
+            self._drain(hub, tid2, max_steps=20)
+            # Failed claude CANNOT be force_passed even when verify_cmd is configured!
+            with self.assertRaises(ValueError) as ctx_fp2:
+                hub.step_action(tid2, "force_pass", "试图放行未跑完的选手", target_agent="claude")
+            self.assertIn("未完成执行", str(ctx_fp2.exception))
+
+            # Simulate cancelled / running message status and verify backend still blocks adoption & force_pass
+            for bad_st in ("cancelled", "running"):
+                hub.db.execute(
+                    "UPDATE messages SET status=? WHERE task_id=? AND kind='arena_work' AND to_agent='claude'",
+                    (bad_st, tid2),
+                )
+                with self.assertRaises(ValueError):
+                    hub.step_action(tid2, "answer", "claude")
+                with self.assertRaises(ValueError):
+                    hub.step_action(tid2, "force_pass", "放行取消或运行中选手", target_agent="claude")
+
+            # Meanwhile codex DID finish execution (status='done') and only failed verify_cmd -> force_pass with reason is allowed and marks merged_unverified
+            hub.step_action(tid2, "force_pass", "codex 已完成代码交付，仅因门禁断言待补而人工放行", target_agent="codex")
+            t2_done = self._task(hub, tid2)
+            self.assertEqual(t2_done["status"], "done")
+            self.assertEqual(t2_done["merge_status"], "merged_unverified")
+            self.assertEqual(json.loads(t2_done["arena_meta"])["winner"], "codex")
+        finally:
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()
