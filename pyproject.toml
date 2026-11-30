@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-team-hub"
 version = "1.2.1"
-description = "让多个 AI 在同一个工作台里圆桌开会、拆解派活、隔离写码、同题比稿与互相验收 · Zero-dependency local multi-AI orchestration & Git Worktree coding hub"
+description = "让多个 AI 圆桌开会、自评复杂度组串并联团队、自由切换订阅子模型、隔离写码与同题比稿 · Zero-dependency local multi-AI orchestration & Git Worktree coding hub"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

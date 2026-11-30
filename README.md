@@ -2,19 +2,41 @@
 
 # Agent Team Hub
 
-**让多个 AI 在同一个工作台里圆桌开会、拆解派活、隔离写码、同题比稿与互相验收**
+**让多个 AI 在同一个工作台里圆桌开会、自评复杂度组队、自由切换订阅子模型、隔离写码与互相验收**
 
-一个跑在你自己电脑上的**零依赖多 AI 团队编排与工程协作中心**。把 Claude Code、Codex、Antigravity (Gemini)、DeepSeek、Kimi、通义千问、智谱 GLM 与本地 Ollama 模型拉进同一个房间——用你自己的 API Key 或已登录的订阅 CLI，先开会碰撞共识，再放进独立 Git Worktree 沙盒并行干活、自动跑测试自愈、审阅代码 Diff、在线预览交付物。
+一个跑在你自己电脑上的**零依赖多 AI 团队编排与工程协作中心**。把 Claude Code、Codex、Antigravity (Gemini)、Cursor、Copilot、OpenCode、DeepSeek、Kimi、通义千问、智谱 GLM、MiniMax 与本地 Ollama 拉进同一个房间——直接复用你已登录的订阅账号（自动识别 `sol` / `astra` / `opus` / `neon` 等订阅子模型）或自有 API Key，从圆桌脑暴、**L1–L4 复杂度自评与串并联组队**，到独立 Git Worktree 沙盒开发、测试门禁自愈、行级 Diff 审阅一气呵成。
 
-[核心功能](#核心功能) · [支持的 AI](#支持的-ai) · [快速开始](#快速开始) · [部署](#部署) · [配置](#配置) · [使用指南](#使用指南) · [安全设计](#安全设计) · [常见问题](#常见问题)
+[核心亮点](#核心功能) · [编排架构](#智能编排与上下文机制) · [支持的 AI](#支持的-ai) · [快速开始](#快速开始) · [部署](#部署) · [配置](#配置) · [使用指南](#使用指南) · [安全设计](#安全设计)
 
-![Python](https://img.shields.io/badge/python-3.11%2B-3776AB) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-blue)
+![Release](https://img.shields.io/github/v/release/xiaodingdang-zf/agent-team-hub?color=2F6BF2) ![Python](https://img.shields.io/badge/python-3.11%2B-3776AB) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
 
-> *English: A local, zero-dependency multi-AI orchestration & coding hub where Claude Code, Codex, Gemini/Antigravity, DeepSeek, Kimi, Qwen, GLM, and local models discuss in group chats, split DAG tasks under a Leader, compete in isolated Git Worktree arenas, self-heal against test gates, and review code diffs—all using your own API keys or signed-in CLI subscriptions. Bilingual UI (`中文 / EN`).*
+> *English: A local, zero-dependency multi-AI orchestration & coding hub. Bring Claude Code, Codex, Antigravity (Gemini), Cursor, Copilot, OpenCode, DeepSeek, Kimi, Qwen, GLM, MiniMax, OpenRouter, and Ollama into one workspace—auto-discovering sub-models inside your existing subscriptions (`sol`/`astra`, `opus`/`sonnet`, `neon`, etc.), auto-triaging task complexity (`L1` single → `L2` pipeline → `L3` parallel/serial DAG → `L4` multi-Worktree Arena PK), self-healing against test gates, and reviewing line-level Git diffs. Bilingual UI (`中文 / EN`).*
 
 ![群聊界面](assets/screenshots/group-chat.png)
+
+## 智能编排与上下文机制
+
+```mermaid
+flowchart LR
+    U["🎯 一句话需求 / 群聊转任务"] --> R{"🤖 首席调度官自评 (L1-L4)"}
+    R -->|"L1 简单明确"| S1["⚡ 单兵直出 (1 位 AI 一步交付)"]
+    R -->|"L2 先后递进"| S2["🔗 串行流水线 (多 AI 逐棒精炼)"]
+    R -->|"L3 多模块协同"| S3["🕸️ 串并联混合 DAG (并行 + 验收)"]
+    R -->|"L4 方案比拼"| S4["⚔️ 多路 Worktree 竞技场 (并行 PK)"]
+    S1 --> G["🛡️ 门禁自愈 · 🔀 Diff 审阅合并"]
+    S2 --> G
+    S3 --> G
+    S4 --> G
+```
+
+| 为什么顺手 | 解决什么痛点 |
+|---|---|
+| **🤖 免配智能自组队（Auto）** | 不用纠结该派谁、拆几步：系统结合项目文件树与各 AI 工具权限，自动在 **L1 单兵 / L2 串行 / L3 串并联 DAG / L4 多路 PK** 之间选择最经济的拓扑，支持调度官故障自动切换。 |
+| **🎛 订阅子模型自动探测与单次切换** | 自动读取本机订阅与网关的模型列表（如 Codex `sol`/`astra`、Antigravity `agy models`、Claude `opus`/`sonnet`、OpenRouter/Ollama `/models`），支持全局默认与单次任务覆盖，手填新模型自动记忆。 |
+| **📖 宽屏无折叠陷阱的交付工作台** | 顶部常驻结构化「🎯 任务目标」卡片，支持 `⤢ 宽屏阅读`、`✨ 核心交付` 过滤、子任务胶囊跳转与吸顶标题卡片，单步支持 20 万字整页顺滑通读。 |
+| **🔀 共享文件真值 + 会话续接** | 开发模式下跨模型通过 Git Worktree 真实文件交接（无工具模型自动双向桥接 Markdown），同模型跨回合自动 `--resume` 续接上下文，长对话自动滑动摘要防爆窗。 |
 
 ## 核心功能
 
@@ -59,7 +81,7 @@
 | 国际 · 按量付费 API | OpenAI（GPT）、Anthropic（Claude API）、Google Gemini API、xAI（Grok）、Mistral、Groq（极速推理）、Perplexity（联网搜索）、Together AI、Fireworks AI、OpenRouter（一个 Key 用几百个模型） |
 | 国内 · 按量付费 API | DeepSeek、Kimi（月之暗面开放平台）、通义千问（阿里云百炼）、智谱 GLM（开放平台）、MiniMax（按量 API）、豆包（火山方舟）、腾讯混元、百度千帆（文心）、硅基流动（聚合国产开源模型）、阶跃星辰 |
 | 订阅套餐 · 用套餐专属 Key | 智谱 GLM Coding Plan、Kimi Code 会员、阿里云百炼 Coding Plan、火山方舟 Coding Plan、MiniMax Token Plan（订阅） |
-| 订阅账号 · 官方命令行（登录即用） | Claude Code（Claude Pro / Max）（内置）、Codex（ChatGPT Plus / Pro）（内置）、Antigravity CLI（Google，取代了 Gemini CLI）（内置）、Qwen Code（通义千问）、Kimi Code CLI（Kimi 会员）、GitHub Copilot CLI（Copilot 订阅）、Cursor CLI（Cursor 订阅）、OpenCode（可接各家账号）、Factory Droid、Grok Build CLI（xAI 订阅） |
+| 订阅账号 · 官方命令行（登录即用） | Claude Code（Claude Pro / Max）（内置）、Codex（ChatGPT Plus / Pro）（内置）、Antigravity CLI（Google，取代了 Gemini CLI）（内置）、Cursor CLI（Cursor 订阅）、GitHub Copilot CLI（Copilot 订阅）、OpenCode（可接各家账号）、Qwen Code（通义千问）、Kimi Code CLI（Kimi 会员）、Factory Droid、Grok Build CLI（xAI 订阅）、Aider（均支持任务内切换子模型） |
 | 本机模型 · 不用 Key | Ollama、LM Studio |
 | 其他 · 自己填 | 任何 OpenAI / Anthropic 兼容接口（中转站、公司内网网关等），任何支持非交互模式的命令行工具 |
 
