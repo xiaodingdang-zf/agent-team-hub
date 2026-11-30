@@ -221,28 +221,30 @@ class Adapter:
         except (OSError, subprocess.TimeoutExpired):
             return "unavailable", "Authentication check timed out"
 
-    def argv(self, prompt: str, workdir: Path, images: list[Path] | None = None, project_dir: Path | None = None) -> list[str]:
+    def argv(self, prompt: str, workdir: Path, images: list[Path] | None = None, project_dir: Path | None = None, model: str = "") -> list[str]:
         images = images or []
         if project_dir is not None and self.name in ("codex", "gemini", "claude"):
-            return self.dev_argv(prompt, Path(project_dir))
+            return self.dev_argv(prompt, Path(project_dir), model=model)
+        m_codex = ["-m", model] if model else []
+        m_long = ["--model", model] if model else []
         if self.name == "codex":
             overrides = self._codex_mcp_overrides()
-            return [*self.command, *overrides, "--sandbox", "workspace-write", "--skip-git-repo-check", "--ephemeral", "-C", str(workdir), prompt, *[arg for path in images for arg in ("-i", str(path))]]
+            return [*self.command, *overrides, *m_codex, "--sandbox", "workspace-write", "--skip-git-repo-check", "--ephemeral", "-C", str(workdir), prompt, *[arg for path in images for arg in ("-i", str(path))]]
         if self.name == "gemini":
             if images:
                 # agy --print has no image flag; it views files itself. Expose only this task's attachment folder.
                 note = ("\n\n本条消息附有图片。请用你的查看文件工具（只读）逐张打开下面这些绝对路径，依据实际看到的内容发言；"
                         "不要运行任何终端命令，不要读取其他文件。打不开时明确说明未看到图片：\n" + "\n".join(map(str, images)))
-                return [*self.command, "--print", prompt + note, "--add-dir", str(images[0].parent),
+                return [*self.command, *m_long, "--print", prompt + note, "--add-dir", str(images[0].parent),
                         "--disable-slash-commands", "--output-format", "text", "--print-timeout", "540s"]
-            return [*self.command, "--print", prompt,
+            return [*self.command, *m_long, "--print", prompt,
                     "--disable-slash-commands", "--output-format", "text", "--print-timeout", "540s"]
         if self.name == "claude":
             image_note = "\n仅可用 Read 读取本条消息列出的图片路径：\n" + "\n".join(map(str, images)) if images else ""
             guard = shlex.join([sys.executable, str(Path(__file__).with_name("claude_read_guard.py")), str(images[0].parent)]) + " || exit 2" if images else ""
             settings = json.dumps({"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": guard}]}]}}) if images else ""
             # Prevent @file expansion, which occurs before PreToolUse hooks.
-            return [*self.command, "-p", prompt.replace("@", "＠") + image_note, "--append-system-prompt",
+            return [*self.command, *m_long, "-p", prompt.replace("@", "＠") + image_note, "--append-system-prompt",
                     f"你是{OWNER_NAME}本地 agent 团队的成员，任务包括内容选题、文案、复核与讨论，不限于编程；直接用中文给出实质回答。",
                     "--permission-mode", "dontAsk", "--tools", "Read" if images else "", *(["--allowedTools", f"Read(/{images[0].parent}/*)", "--setting-sources", "", "--strict-mcp-config", "--settings", settings] if images else []), "--disable-slash-commands", "--no-session-persistence"]
         if self.name == "minimax":
@@ -252,17 +254,19 @@ class Adapter:
             return [*self.command, str(prompt_path), *[str(p) for p in images]]
         return [*self.command, prompt]
 
-    def dev_argv(self, prompt: str, project_dir: Path) -> list[str]:
+    def dev_argv(self, prompt: str, project_dir: Path, model: str = "") -> list[str]:
         """Dev mode: real tools, working root = project_dir (validated by the hub)."""
+        m_codex = ["-m", model] if model else []
+        m_long = ["--model", model] if model else []
         if self.name == "codex":
-            return [*self.command, *self._codex_mcp_overrides(), "-c", "sandbox_workspace_write.network_access=true",
+            return [*self.command, *self._codex_mcp_overrides(), *m_codex, "-c", "sandbox_workspace_write.network_access=true",
                     "--sandbox", "workspace-write", "--skip-git-repo-check", "--ephemeral", "-C", str(project_dir), prompt]
         if self.name == "gemini":
             # accept-edits auto-approves file edits only; --sandbox restricts terminal use. No skip-permissions.
-            return [*self.command, "--print", prompt, "--mode", "accept-edits", "--sandbox", "--add-dir", str(project_dir),
+            return [*self.command, *m_long, "--print", prompt, "--mode", "accept-edits", "--sandbox", "--add-dir", str(project_dir),
                     "--disable-slash-commands", "--output-format", "text", "--print-timeout", f"{DEV_PRINT_TIMEOUT}s"]
         if self.name == "claude":
-            return [*self.command, "-p", prompt.replace("@", "＠"), "--append-system-prompt",
+            return [*self.command, *m_long, "-p", prompt.replace("@", "＠"), "--append-system-prompt",
                     f"你是{OWNER_NAME}本地 agent 团队的成员，当前处于开发模式，工作目录是 {project_dir}；只在该目录内读写文件和运行命令，用中文汇报真实执行的命令与结果。",
                     "--permission-mode", "dontAsk", "--tools", ",".join(CLAUDE_DEV_TOOLS),
                     "--allowedTools", ",".join(CLAUDE_DEV_TOOLS), "--disallowedTools", *CLAUDE_DEV_DENY,
@@ -280,7 +284,7 @@ class Adapter:
         return [arg for name in servers if re.fullmatch(r"[A-Za-z0-9_-]+", name)
                 for arg in ("-c", f"mcp_servers.{name}.enabled=false")]
 
-    def _stream_cli_argv(self, base_argv: list[str], project_dir: Path | None, session_id: str = "") -> tuple[list[str], bool]:
+    def _stream_cli_argv(self, base_argv: list[str], project_dir: Path | None, session_id: str = "", model: str = "") -> tuple[list[str], bool]:
         """Upgrade real claude/codex invocations to structured JSONL streaming + optional session resume."""
         if not self.command:
             return base_argv, False
@@ -293,9 +297,10 @@ class Adapter:
             return args, True
         if exe_name == "codex" and self.name == "codex":
             prompt_arg = base_argv[-1]
+            m_codex = ["-m", model] if model else []
             if project_dir is not None and session_id:
                 return [
-                    self.command[0], "exec", "resume", *self._codex_mcp_overrides(),
+                    self.command[0], "exec", "resume", *self._codex_mcp_overrides(), *m_codex,
                     "-c", "sandbox_workspace_write.network_access=true",
                     "--skip-git-repo-check", "--json", session_id, prompt_arg,
                 ], True
@@ -306,35 +311,49 @@ class Adapter:
 
     def run(self, prompt: str, workdir: Path, timeout: int | None = None, pid_callback=None, images: list[Path] | None = None,
             project_dir: Path | None = None, stream_callback=None, stream_file: Path | None = None,
-            session_id: str = "") -> Result:
+            session_id: str = "", model: str = "") -> Result:
         if self.command is None:
             return Result("failed", "", "Manual agent has no CLI", 0)
+        clean_model = str(model or "").strip()
+        if clean_model.startswith("-"):
+            clean_model = ""
         workdir.mkdir(parents=True, exist_ok=True)
         if self.name not in DEV_AGENTS: project_dir = None
         cwd = Path(project_dir) if project_dir is not None else workdir
         if project_dir is not None: cwd.mkdir(parents=True, exist_ok=True)
-        base_argv = self.argv(prompt, workdir, images, project_dir) if project_dir is not None else self.argv(prompt, workdir, images)
+        try:
+            base_argv = (
+                self.argv(prompt, workdir, images, project_dir, model=clean_model)
+                if project_dir is not None
+                else self.argv(prompt, workdir, images, model=clean_model)
+            )
+        except TypeError:
+            base_argv = self.argv(prompt, workdir, images, project_dir) if project_dir is not None else self.argv(prompt, workdir, images)
         use_jsonl = False
         if stream_callback is not None:
-            argv, use_jsonl = self._stream_cli_argv(base_argv, project_dir, session_id=session_id)
+            argv, use_jsonl = self._stream_cli_argv(base_argv, project_dir, session_id=session_id, model=clean_model)
         else:
             argv = base_argv
 
-        res = self._run_once(argv, cwd, timeout, pid_callback, project_dir, stream_callback, stream_file, use_jsonl)
+        res = self._run_once(argv, cwd, timeout, pid_callback, project_dir, stream_callback, stream_file, use_jsonl, model=clean_model)
         # If resuming a prior CLI session failed (e.g. session expired or pruned), transparently retry fresh once!
         if session_id and use_jsonl and res.status == "failed" and project_dir is not None:
-            fresh_argv, fresh_jsonl = self._stream_cli_argv(base_argv, project_dir, session_id="")
-            res = self._run_once(fresh_argv, cwd, timeout, pid_callback, project_dir, stream_callback, stream_file, fresh_jsonl)
+            fresh_argv, fresh_jsonl = self._stream_cli_argv(base_argv, project_dir, session_id="", model=clean_model)
+            res = self._run_once(fresh_argv, cwd, timeout, pid_callback, project_dir, stream_callback, stream_file, fresh_jsonl, model=clean_model)
         return res
 
     def _run_once(self, argv: list[str], cwd: Path, timeout: int | None, pid_callback, project_dir: Path | None,
-                  stream_callback, stream_file: Path | None, use_jsonl: bool) -> Result:
+                  stream_callback, stream_file: Path | None, use_jsonl: bool, model: str = "") -> Result:
         start = time.monotonic()
         out, err = bytearray(), bytearray()
         overflow = [False, False]
         try:
             env = os.environ.copy()
             env.pop("MINIMAX_API_KEY", None)
+            if model and (self.name == "minimax" or getattr(self, "worker_codes", False)):
+                env["HUB_MODEL_OVERRIDE"] = model
+            else:
+                env.pop("HUB_MODEL_OVERRIDE", None)
             if stream_file is not None:
                 env["HUB_STREAM_FILE"] = str(stream_file)
             p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -517,7 +536,7 @@ class OpenAICompatAdapter(Adapter):
         options = ["--protocol", protocol, "--auth", auth] if (protocol, auth) != ("openai", "bearer") else []
         super().__init__(name, [sys.executable, str(Path(__file__).with_name("openai_worker.py")), *options, str(key_file), base_url, model])
 
-    def argv(self, prompt, workdir, images=None, project_dir=None):
+    def argv(self, prompt, workdir, images=None, project_dir=None, model: str = ""):
         prompt_path = workdir / f"{self.name}-prompt.txt"
         prompt_path.write_text(prompt, encoding="utf-8")
         prompt_path.chmod(0o600)
@@ -536,18 +555,42 @@ class OpenAICompatAdapter(Adapter):
 
 
 class CliAdapter(Adapter):
-    """Any non-interactive CLI the user installed and signed in to. {prompt} marks where the prompt goes."""
+    """Any non-interactive CLI the user installed and signed in to. {prompt} marks where the prompt goes; {model} is optional."""
 
     def __init__(self, name: str, template: str):
         self.template = template
         super().__init__(name, shlex.split(template))
 
-    def argv(self, prompt, workdir, images=None, project_dir=None):
+    def argv(self, prompt, workdir, images=None, project_dir=None, model: str = ""):
         if images:   # CLI agents look at files themselves: hand them the attachment paths
             prompt += "\n\n本条消息附有图片，请用你的读文件/看图能力打开这些绝对路径后再发言；打不开就明确说没看到：\n" + "\n".join(map(str, images))
-        if any("{prompt}" in part for part in self.command):
-            return [part.replace("{prompt}", prompt) for part in self.command]
-        return [*self.command, prompt]
+        m_val = str(model or "").strip()
+        if m_val.startswith("-"):
+            m_val = ""
+        tokens: list[str] = []
+        has_model_ph = any("{model}" in part for part in self.command)
+        skip_next = False
+        for i, part in enumerate(self.command):
+            if skip_next:
+                skip_next = False
+                continue
+            if not m_val and part in ("-m", "--model") and i + 1 < len(self.command) and self.command[i + 1] == "{model}":
+                skip_next = True
+                continue
+            if not m_val and (part == "{model}" or part.startswith(("--model={model}", "-m={model}"))):
+                continue
+            if m_val and "{model}" in part:
+                part = part.replace("{model}", m_val)
+            tokens.append(part)
+        if m_val and not has_model_ph and tokens:
+            exe = Path(tokens[0]).name.lower()
+            short_flag = exe in ("codex", "opencode", "droid", "grok")
+            flag_pair = ["-m", m_val] if short_flag else ["--model", m_val]
+            ins_at = 2 if len(tokens) > 1 and tokens[1] in ("exec", "run") else 1
+            tokens = tokens[:ins_at] + flag_pair + tokens[ins_at:]
+        if any("{prompt}" in part for part in tokens):
+            return [part.replace("{prompt}", prompt) for part in tokens]
+        return [*tokens, prompt]
 
     def check(self) -> tuple[str, str]:
         exe = self.command[0] if self.command else ""
@@ -587,3 +630,167 @@ def production_adapters() -> dict[str, Adapter]:
         "claude": Adapter("claude", [claude] if claude else None),
         "minimax": MiniMaxAdapter(),
     }
+
+
+_DISCOVERED_MODELS: dict[str, list[dict[str, str]]] = {}
+_CURATED_CLI_MODELS: dict[str, list[tuple[str, str]]] = {
+    "claude": [
+        ("opus", "Claude Opus（订阅最新旗舰）"),
+        ("sonnet", "Claude Sonnet（均衡主力）"),
+        ("haiku", "Claude Haiku（极速轻量）"),
+        ("opusplan", "Opus 规划 + Sonnet 执行"),
+        ("claude-opus-4-6", "claude-opus-4-6"),
+        ("claude-sonnet-4-6", "claude-sonnet-4-6"),
+        ("claude-haiku-4-5", "claude-haiku-4-5"),
+    ],
+    "minimax": [
+        ("MiniMax-M3", "MiniMax-M3（旗舰看图/推理）"),
+        ("MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash（高速看图）"),
+        ("MiniMax-M3.1-Flash-Preview", "MiniMax-M3.1-Flash-Preview"),
+        ("MiniMax-M2.7", "MiniMax-M2.7"),
+    ],
+    "codex": [
+        ("gpt-5.4", "GPT-5.4"),
+        ("o3", "o3"),
+        ("o4-mini", "o4-mini"),
+    ],
+    "gemini": [
+        ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+    ],
+    "qwen": [("qwen3-coder-plus", "Qwen3 Coder Plus"), ("qwen-max", "Qwen Max"), ("qwen-plus", "Qwen Plus")],
+    "kimi": [("kimi-for-coding", "Kimi for Coding"), ("kimi-k2-5", "Kimi K2.5"), ("kimi-latest", "Kimi Latest")],
+    "copilot": [("claude-sonnet-4.5", "Claude Sonnet 4.5"), ("claude-opus-4.5", "Claude Opus 4.5"), ("gpt-5", "GPT-5"), ("o3", "o3"), ("gemini-2.5-pro", "Gemini 2.5 Pro")],
+    "cursor-agent": [("claude-4.5-sonnet", "Claude 4.5 Sonnet"), ("claude-4.5-opus", "Claude 4.5 Opus"), ("gpt-5", "GPT-5"), ("gemini-2.5-pro", "Gemini 2.5 Pro"), ("grok-4", "Grok 4")],
+    "droid": [("claude-sonnet-4-5", "Claude Sonnet 4.5"), ("gpt-5", "GPT-5"), ("o3", "o3")],
+    "grok": [("grok-4", "Grok 4"), ("grok-code-fast-1", "Grok Code Fast 1"), ("grok-3", "Grok 3")],
+}
+
+
+def _read_codex_local_models() -> tuple[str, list[dict[str, str]]]:
+    codex_dir = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    native_default = ""
+    try:
+        cfg = tomllib.loads((codex_dir / "config.toml").read_text(encoding="utf-8"))
+        if isinstance(cfg.get("model"), str):
+            native_default = cfg["model"].strip()
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        pass
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    try:
+        cache_files = sorted(codex_dir.glob("models_cache*.json"), key=lambda p: (p.name != "models_cache.json", p.name))
+    except OSError:
+        cache_files = []
+    for cp in cache_files[:4]:
+        try:
+            raw = json.loads(cp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        items = raw.get("models", raw) if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            continue
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            if m.get("visibility") == "hide":
+                continue
+            mid = str(m.get("slug") or m.get("id") or m.get("name") or "").strip()
+            if not mid or mid.startswith("-") or mid in seen:
+                continue
+            seen.add(mid)
+            disp = str(m.get("display_name") or mid).strip()
+            found.append({"id": mid, "label": disp if disp != mid else mid})
+    return native_default, found
+
+
+def refresh_cli_models(exe_path: str, kind: str) -> list[dict[str, str]]:
+    """Run non-interactive model listing (`agy models` or `opencode models`) and cache results."""
+    if not exe_path or not (shutil.which(exe_path) or Path(exe_path).is_file()):
+        return []
+    try:
+        p = subprocess.run(
+            [exe_path, "models"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if p.returncode != 0:
+        return []
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in (p.stdout or "").splitlines():
+        s = line.strip()
+        if not s or s.lower().startswith(("fetching ", "available ", "model", "---")):
+            continue
+        if "\t" in s:
+            mid, label = s.split("\t", 1)
+            mid, label = mid.strip(), label.strip()
+        else:
+            parts = s.split(None, 1)
+            mid = parts[0].strip()
+            label = parts[1].strip() if len(parts) > 1 else mid
+        if not mid or mid.startswith("-") or " " in mid or mid in seen:
+            continue
+        seen.add(mid)
+        items.append({"id": mid, "label": label})
+    if items:
+        _DISCOVERED_MODELS[kind] = items[:120]
+    return items[:120]
+
+
+def discover_agent_models(agent_name: str, adapter: Adapter | None, custom_spec: dict | None = None,
+                          saved_ids: list[str] | tuple[str, ...] = (), live_refresh: bool = False) -> dict:
+    """Return {"native_default": str, "models": [{"id": str, "label": str}, ...]} without touching secrets."""
+    native_default = ""
+    raw_items: list[dict[str, str]] = []
+    exe_name = Path(adapter.command[0]).name.lower() if (adapter and adapter.command) else ""
+
+    if agent_name == "codex" or exe_name == "codex":
+        native_default, local_codex = _read_codex_local_models()
+        raw_items.extend(local_codex)
+        if not local_codex:
+            raw_items.extend({"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["codex"])
+    elif agent_name == "gemini" or exe_name == "agy":
+        if live_refresh and adapter and adapter.command:
+            refresh_cli_models(adapter.command[0], "agy")
+        cached = _DISCOVERED_MODELS.get("agy") or []
+        raw_items.extend(cached if cached else [{"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["gemini"]])
+    elif agent_name == "claude" or exe_name == "claude":
+        raw_items.extend({"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["claude"])
+    elif agent_name == "minimax":
+        native_default = "MiniMax-M3"
+        raw_items.extend({"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["minimax"])
+    elif custom_spec and custom_spec.get("type") == "openai":
+        native_default = str(custom_spec.get("model") or "").strip()
+        if native_default:
+            raw_items.append({"id": native_default, "label": f"{native_default}（已配默认）"})
+        cached = _DISCOVERED_MODELS.get(f"api:{agent_name}") or []
+        raw_items.extend(cached)
+    else:
+        if exe_name == "opencode":
+            if live_refresh and adapter and adapter.command:
+                refresh_cli_models(adapter.command[0], f"cli:{agent_name}")
+            raw_items.extend(_DISCOVERED_MODELS.get(f"cli:{agent_name}") or [])
+        for k, v in _CURATED_CLI_MODELS.get(exe_name, []):
+            raw_items.append({"id": k, "label": v})
+
+    # Merge user-saved / previously used model IDs at the front or deduplicated
+    out: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for sid in saved_ids or ():
+        s = str(sid or "").strip()
+        if s and not s.startswith("-") and s not in seen_ids:
+            seen_ids.add(s)
+            existing = next((x for x in raw_items if x["id"] == s), None)
+            out.append(existing or {"id": s, "label": s})
+    for it in raw_items:
+        mid = it["id"]
+        if mid not in seen_ids:
+            seen_ids.add(mid)
+            out.append(it)
+    return {"native_default": native_default, "models": out[:150]}

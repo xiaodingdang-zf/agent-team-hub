@@ -33,9 +33,9 @@ def _api(pid, label, group, base_url, *, name=None, protocol="openai", auth="bea
             "note": note, "key_prefix": key_prefix}
 
 
-def _cli(pid, label, command, *, name=None, install="", login="", vision=False, note="", builtin=None, docs="", group="cli"):
+def _cli(pid, label, command, *, name=None, install="", login="", vision=False, models=(), note="", builtin=None, docs="", group="cli"):
     return {"id": pid, "label": label, "group": group, "kind": "cli", "name": name or pid, "command": command,
-            "install": install, "login": login, "vision": vision, "note": note, "builtin": builtin, "docs": docs}
+            "models": list(models), "install": install, "login": login, "vision": vision, "note": note, "builtin": builtin, "docs": docs}
 
 
 PROVIDERS = [
@@ -100,35 +100,45 @@ PROVIDERS = [
          key_url="https://platform.minimaxi.com/user-center/payment/token-plan",
          note="内置的 minimax 成员已经走这个套餐；想再加一个 MiniMax 成员时用这项。海外：https://api.minimax.io/anthropic"),
     # ---------------------------------------------------------------- subscription accounts via official CLI
-    _cli("claude-code", "Claude Code（Claude Pro / Max）", "claude -p {prompt}", builtin="claude",
+    _cli("claude-code", "Claude Code（Claude Pro / Max）", "claude --model {model} -p {prompt}", builtin="claude",
+         models=("opus", "sonnet", "haiku", "opusplan", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"),
          install="npm install -g @anthropic-ai/claude-code", login="claude  （进去后按提示登录）"),
-    _cli("codex", "Codex（ChatGPT Plus / Pro）", "codex exec {prompt}", builtin="codex",
+    _cli("codex", "Codex（ChatGPT Plus / Pro）", "codex exec -m {model} {prompt}", builtin="codex",
          install="npm install -g @openai/codex", login="codex login"),
-    _cli("antigravity", "Antigravity CLI（Google，取代了 Gemini CLI）", "agy --print {prompt}", builtin="gemini",
+    _cli("antigravity", "Antigravity CLI（Google，取代了 Gemini CLI）", "agy --model {model} --print {prompt}", builtin="gemini",
          install="按 Google Antigravity 官网说明安装", login="agy  （进去后按提示登录 Google 账号）"),
-    _cli("qwen-code", "Qwen Code（通义千问）", "qwen -p {prompt} --output-format text", name="qwen-code",
+    _cli("qwen-code", "Qwen Code（通义千问）", "qwen --model {model} -p {prompt} --output-format text", name="qwen-code",
+         models=("qwen3-coder-plus", "qwen-max", "qwen-plus"),
          install="npm install -g @qwen-code/qwen-code", login="qwen  （进去后选登录方式）",
          note="默认审批模式下，需要批准的工具调用会直接失败，所以它只会回答文字。",
          docs="https://qwenlm.github.io/qwen-code-docs/zh/users/features/headless/"),
-    _cli("kimi-cli", "Kimi Code CLI（Kimi 会员）", "kimi --quiet -p {prompt}", name="kimi-cli",
+    _cli("kimi-cli", "Kimi Code CLI（Kimi 会员）", "kimi --model {model} --quiet -p {prompt}", name="kimi-cli",
+         models=("kimi-for-coding", "kimi-k2-5", "kimi-latest"),
          install="curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash", login="kimi login",
          note=CLI_TOOLS_NOTE + " 非交互模式会自动批准工具调用。", docs="https://www.kimi.com/code/docs/"),
-    _cli("copilot", "GitHub Copilot CLI（Copilot 订阅）", "copilot -p {prompt} -s --no-ask-user", name="copilot",
+    _cli("copilot", "GitHub Copilot CLI（Copilot 订阅）", "copilot --model {model} -p {prompt} -s --no-ask-user", name="copilot",
+         models=("claude-sonnet-4.5", "claude-opus-4.5", "gpt-5", "o3", "gemini-2.5-pro"),
          install="npm install -g @github/copilot", login="copilot  （进去后输入 /login）",
-         note="没给 --allow-all-tools，工具调用会被拒绝，只回答文字。",
+         note="支持在任务里自由切换 Copilot 订阅包含的 Claude / GPT / Gemini 模型。没给 --allow-all-tools，只回答文字。",
          docs="https://docs.github.com/en/copilot/how-tos/copilot-cli/automate-copilot-cli/run-cli-programmatically"),
-    _cli("cursor", "Cursor CLI（Cursor 订阅）", "cursor-agent -p --output-format text {prompt}", name="cursor",
+    _cli("cursor", "Cursor CLI（Cursor 订阅）", "cursor-agent --model {model} -p --output-format text {prompt}", name="cursor",
+         models=("claude-4.5-sonnet", "claude-4.5-opus", "gpt-5", "gemini-2.5-pro", "grok-4"),
          install="curl https://cursor.com/install -fsS | bash", login="cursor-agent login",
-         note="不加 --force 时只提建议、不改文件。官方论坛报告过 -p 偶发卡住，平台会按超时结束它。",
+         note="支持在任务里切换 Cursor 订阅下的各家模型。不加 --force 时只提建议、不改文件。",
          docs="https://cursor.com/docs/cli/headless"),
-    _cli("opencode", "OpenCode（可接各家账号）", "opencode run {prompt}", name="opencode",
+    _cli("opencode", "OpenCode（可接各家账号）", "opencode run -m {model} {prompt}", name="opencode",
          install="curl -fsSL https://opencode.ai/install | bash", login="opencode auth login",
-         note=CLI_TOOLS_NOTE + " 非交互模式会自动批准所有权限。", docs="https://opencode.ai/docs/cli"),
-    _cli("droid", "Factory Droid", "droid exec {prompt}", name="droid",
+         note=CLI_TOOLS_NOTE + " 支持点「刷新模型」自动读取 opencode models 列表；非交互模式会自动批准所有权限。", docs="https://opencode.ai/docs/cli"),
+    _cli("droid", "Factory Droid", "droid exec -m {model} {prompt}", name="droid",
+         models=("claude-sonnet-4-5", "gpt-5", "o3"),
          install="curl -fsSL https://app.factory.ai/cli | sh", login="droid  （进去后登录）",
          note="默认只读模式，不改文件。", docs="https://docs.factory.ai/cli/droid-exec/overview"),
-    _cli("grok-cli", "Grok Build CLI（xAI 订阅）", "grok -p {prompt}", name="grok-cli",
+    _cli("grok-cli", "Grok Build CLI（xAI 订阅）", "grok -m {model} -p {prompt}", name="grok-cli",
+         models=("grok-4", "grok-code-fast-1", "grok-3"),
          install="按 xAI 官网说明安装", login="grok  （进去后登录）", note=CLI_TOOLS_NOTE),
+    _cli("aider", "Aider（通用编程 CLI）", "aider --model {model} --yes-always --no-git --message {prompt}", name="aider",
+         install="python3 -m pip install aider-install && aider-install", login="按需配置对应模型环境",
+         note=CLI_TOOLS_NOTE + " 支持通过 {model} 在任务中切换任意 Aider 支持的模型。"),
     # ---------------------------------------------------------------- local
     _api("ollama", "Ollama", "local", "http://localhost:11434/v1", key_url="https://ollama.com/download",
          note="先在本机装好 Ollama 并 ollama pull 一个模型，再点「获取模型列表」。"),
@@ -138,7 +148,7 @@ PROVIDERS = [
     _api("custom-openai", "其他 OpenAI 兼容接口", "custom", "", name="", note="中转站、公司内网网关、Azure 以外的兼容服务都可以。"),
     _api("custom-anthropic", "其他 Anthropic 兼容接口", "custom", "", name="", protocol="anthropic",
          note="填到 /v1/messages 之前那一段地址。鉴权默认用 Bearer，Anthropic 官方是 x-api-key。"),
-    _cli("custom-cli", "其他命令行工具", "", name="", group="custom", note="{prompt} 的位置放提示词，例如：mytool --print {prompt}"),
+    _cli("custom-cli", "其他命令行工具", "", name="", group="custom", note="{prompt} 放提示词，可选加 -m {model} 或 --model {model} 支持在任务中切模型（未指定模型时自动省略该参数）。"),
 ]
 
 

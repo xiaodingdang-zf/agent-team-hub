@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.2.1 · 2026-11-30
+
+- **通用订阅子模型自动发现与任务级自由切换**：
+  - **本机与远端动态探测（不写死模型名）**：Codex 自动解析 `~/.codex/models_cache*.json` 与 `config.toml`（识别 `sol` / `astra` / `terra` / `o3` 等所有账号可见模型）；Antigravity 自动执行 `agy models` 实时拉取；OpenCode 支持 `opencode models` 探测；所有 OpenAI / Anthropic 兼容接口（OpenRouter、Ollama、各类 Coding Plan 等）支持一键拉取并缓存模型列表；内置 Claude Code、MiniMax、Cursor CLI、GitHub Copilot CLI、Qwen Code、Kimi CLI、Factory Droid、Grok CLI、Aider 常用子模型预设。
+  - **两级切换 + 自定义模型自动记忆**：支持在「设置 → AI 成员」配置全局默认子模型，并支持在「新建任务 / 发起群聊 / 定时任务」（含 `Auto 智能自组队` 模式）按单次任务下拉或手填任意新模型名（手填模型自动记忆供后续点选）；任务交付卡片与群聊消息头部实时标注每一步实际运行的子模型标签。
+  - **第三方 CLI `{model}` 通用模板与同订阅多模型分身**：自定义命令行模板支持 `-m {model}` / `--model {model}` 占位符（未指定子模型时自动剥离参数走默认）；支持为同一订阅创建固定模型的独立分身以参与同场竞技场 PK 或群聊。
+
 ## v1.2.0 · 2026-11-30
 
 - **新增「🤖 智能自组队（Auto）」复杂度自评与串并联拓扑自编排引擎**：

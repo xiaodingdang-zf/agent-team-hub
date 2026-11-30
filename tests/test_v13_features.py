@@ -632,6 +632,134 @@ class V13FeaturesTests(unittest.TestCase):
         finally:
             hub.close()
 
+    def test_subscription_submodel_discovery_and_per_task_overrides(self):
+        import adapters as adapters_mod
+        import settings as settings_mod
+        from adapters import CliAdapter
+
+        # 1. Codex local cache discovery + config.toml native_default (without touching auth)
+        fake_codex_home = self.root / "fake_codex"
+        fake_codex_home.mkdir()
+        (fake_codex_home / "config.toml").write_text('model = "gpt-6.2-sol"\n', encoding="utf-8")
+        (fake_codex_home / "models_cache.json").write_text(
+            json.dumps({
+                "models": [
+                    {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list"},
+                    {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "visibility": "list"},
+                    {"slug": "secret-internal", "display_name": "Hidden", "visibility": "hide"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
+            codex_ad = Adapter("codex", ["/usr/local/bin/codex", "exec"])
+            info = adapters_mod.discover_agent_models("codex", codex_ad)
+            self.assertEqual(info["native_default"], "gpt-6.2-sol")
+            ids = [m["id"] for m in info["models"]]
+            self.assertEqual(ids, ["gpt-6.2-sol", "gpt-6.2-astra"])
+
+            # Verify CLI argv & resume argv model flag injection for codex, claude, gemini, and custom CLIs
+            c_argv = codex_ad.argv("hello", self.root, model="gpt-6.2-astra")
+            self.assertIn("-m", c_argv)
+            self.assertEqual(c_argv[c_argv.index("-m") + 1], "gpt-6.2-astra")
+            res_argv, _ = codex_ad._stream_cli_argv(c_argv, self.root, session_id="sess-1", model="gpt-6.2-astra")
+            self.assertIn("-m", res_argv)
+            self.assertEqual(res_argv[res_argv.index("-m") + 1], "gpt-6.2-astra")
+
+        claude_ad = Adapter("claude", ["/usr/local/bin/claude"])
+        cl_argv = claude_ad.dev_argv("fix bug", self.root, model="opus")
+        self.assertEqual(cl_argv[1:3], ["--model", "opus"])
+
+        gem_ad = Adapter("gemini", ["/usr/local/bin/agy"])
+        gm_argv = gem_ad.argv("hi", self.root, model="gemini-4-neon-high")
+        self.assertEqual(gm_argv[1:3], ["--model", "gemini-4-neon-high"])
+
+        # Third-party CLI {model} placeholder: populated when set, cleanly stripped when empty!
+        qwen_cli = CliAdapter("qwen-code", "qwen --model {model} -p {prompt}")
+        self.assertEqual(qwen_cli.argv("你好", self.root, model="qwen3-coder-plus"), ["qwen", "--model", "qwen3-coder-plus", "-p", "你好"])
+        self.assertEqual(qwen_cli.argv("你好", self.root, model=""), ["qwen", "-p", "你好"])
+
+        # Third-party CLI without {model} auto-injects -m / --model when overridden
+        oc_cli = CliAdapter("opencode", "opencode run {prompt}")
+        self.assertEqual(oc_cli.argv("hi", self.root, model="anthropic/claude-sonnet-4"), ["opencode", "run", "-m", "anthropic/claude-sonnet-4", "hi"])
+
+        # Flag injection must be rejected
+        with self.assertRaises(ValueError):
+            settings_mod.validate_model_map({"codex": "--evil-flag"})
+
+        # 2. Fake agy models CLI discovery + Hub end-to-end per-task model_overrides & model_used recording
+        fake_agy = self.root / "agy"
+        fake_agy.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if sys.argv[1:] == ['models']:\n"
+            "    print('Fetching available models...')\n"
+            "    print('gemini-4-neon-high\\tGemini 4 Neon (High)')\n"
+            "    print('claude-opus-5-5-high\\tClaude Opus 5.5 (High)')\n"
+            "elif sys.argv[1:] == ['--version']:\n"
+            "    print('agy 2.0')\n"
+            "else:\n"
+            "    print('MODEL_ARGS=' + ' '.join(sys.argv[1:4]))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        echo_codex = self.root / "codex"
+        echo_codex.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('codex 1.0'); sys.exit(0)\n"
+            "m = sys.argv[sys.argv.index('-m') + 1] if '-m' in sys.argv else 'default'\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'id': '1', 'type': 'agent_message', 'text': 'RAN_WITH=' + m}}))\n",
+            encoding="utf-8",
+        )
+        echo_codex.chmod(0o755)
+
+        hub = Hub(self.root / "hub_models", {
+            "codex": Adapter("codex", [str(echo_codex), "exec"]),
+            "gemini": Adapter("gemini", [str(fake_agy)]),
+        })
+        hub.stop_event.set()
+        if hub.thread:
+            hub.thread.join(timeout=2)
+            hub.thread = None
+        hub.stop_event.clear()
+        try:
+            disc = hub.discover_agent_models("gemini")
+            self.assertEqual([m["id"] for m in disc["models"][:2]], ["gemini-4-neon-high", "claude-opus-5-5-high"])
+
+            # Save global default for codex = gpt-6.2-sol, then override per-task with gpt-6.2-astra!
+            hub.update_settings({"default_models": {"codex": "gpt-6.2-sol"}})
+            self.assertEqual(hub.snapshot()["agents"][0]["default_model"], "gpt-6.2-sol")
+
+            tid_def = hub.create_task("默认模型测试", "测试默认", ["codex"], "pipeline")
+            hub._execute(hub.db.execute("SELECT id FROM messages WHERE task_id=?", (tid_def,)).fetchone()[0])
+            m_def = hub.snapshot(tid_def)["messages"][0]
+            self.assertEqual(m_def["model_used"], "gpt-6.2-sol")
+            self.assertIn("RAN_WITH=gpt-6.2-sol", m_def["output"])
+
+            tid_ov = hub.create_task(
+                "任务级覆盖测试",
+                "测试切到 astra 和 neon",
+                ["codex", "gemini"],
+                "pipeline",
+                model_overrides={"codex": "gpt-6.2-astra", "gemini": "gemini-4-neon-high"},
+            )
+            for _ in range(2):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1", (tid_ov,)).fetchone()
+                self.assertIsNotNone(nxt)
+                hub._execute(nxt[0])
+            msgs_ov = hub.snapshot(tid_ov)["messages"]
+            self.assertEqual([m["model_used"] for m in msgs_ov], ["gpt-6.2-astra", "gemini-4-neon-high"])
+            self.assertIn("RAN_WITH=gpt-6.2-astra", msgs_ov[0]["output"])
+            self.assertIn("--model gemini-4-neon-high", msgs_ov[1]["output"])
+
+            # Newly used custom model name is remembered in saved_models for future dropdowns
+            self.assertIn("gpt-6.2-astra", hub.settings_view()["saved_models"].get("codex", []))
+        finally:
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()

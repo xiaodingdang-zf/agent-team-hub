@@ -359,9 +359,10 @@ class Hub:
                       "leader": "TEXT NOT NULL DEFAULT ''", "plan": "TEXT NOT NULL DEFAULT ''", "files": "TEXT NOT NULL DEFAULT '[]'", "plan_index": "INTEGER NOT NULL DEFAULT 0", "source_chat": "TEXT NOT NULL DEFAULT ''",
                       "worktree_dir": "TEXT NOT NULL DEFAULT ''", "worktree_branch": "TEXT NOT NULL DEFAULT ''", "base_commit": "TEXT NOT NULL DEFAULT ''",
                       "verify_cmd": "TEXT NOT NULL DEFAULT ''", "merge_status": "TEXT NOT NULL DEFAULT ''", "arena_meta": "TEXT NOT NULL DEFAULT '{}'",
-                      "auto_meta": "TEXT NOT NULL DEFAULT '{}'", "agent_sessions": "TEXT NOT NULL DEFAULT '{}'", "archived": "INTEGER NOT NULL DEFAULT 0"},
+                      "auto_meta": "TEXT NOT NULL DEFAULT '{}'", "model_overrides": "TEXT NOT NULL DEFAULT '{}'", "agent_sessions": "TEXT NOT NULL DEFAULT '{}'", "archived": "INTEGER NOT NULL DEFAULT 0"},
             "messages": {"round": "INTEGER NOT NULL DEFAULT 0", "speaker": "TEXT", "visible_transcript_hash": "TEXT", "event_at": "REAL", "attachments": "TEXT NOT NULL DEFAULT '[]'", "kind": "TEXT NOT NULL DEFAULT ''", "sub_index": "INTEGER NOT NULL DEFAULT -1",
-                         "verify_result": "TEXT NOT NULL DEFAULT ''", "usage_json": "TEXT NOT NULL DEFAULT ''", "tools_json": "TEXT NOT NULL DEFAULT '[]'", "pinned": "INTEGER NOT NULL DEFAULT 0"},
+                         "verify_result": "TEXT NOT NULL DEFAULT ''", "usage_json": "TEXT NOT NULL DEFAULT ''", "tools_json": "TEXT NOT NULL DEFAULT '[]'", "pinned": "INTEGER NOT NULL DEFAULT 0", "model_used": "TEXT NOT NULL DEFAULT ''"},
+            "schedules": {"model_overrides": "TEXT NOT NULL DEFAULT '{}'"},
         }.items():
             existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             for column, definition in columns.items():
@@ -382,6 +383,60 @@ class Hub:
         if start_scheduler:
             self.thread = threading.Thread(target=self._loop, name="scheduler", daemon=True)
             self.thread.start()
+            gem_ad = self.adapters.get("gemini")
+            if gem_ad and gem_ad.command and Path(gem_ad.command[0]).name.lower() == "agy" and Path(gem_ad.command[0]).is_file():
+                threading.Thread(target=self._warm_cli_models, daemon=True).start()
+
+    def _warm_cli_models(self):
+        try:
+            gem_ad = self.adapters.get("gemini")
+            if gem_ad and gem_ad.command:
+                adapters_mod.refresh_cli_models(gem_ad.command[0], "agy")
+                self._emit_event("refresh", {})
+        except Exception:
+            pass
+
+    def _remember_models(self, model_map: dict[str, str]):
+        if not model_map:
+            return
+        saved = dict(self.settings.get("saved_models") or {})
+        changed = False
+        for ag, mid in model_map.items():
+            if not settings_mod.valid_model_id(mid):
+                continue
+            cur = list(saved.get(ag) or [])
+            if mid not in cur:
+                saved[ag] = ([mid] + cur)[:60]
+                changed = True
+        if changed:
+            self.settings["saved_models"] = saved
+            try:
+                settings_mod.save(self.settings)
+            except OSError:
+                pass
+
+    def _resolve_model(self, task, agent_name: str) -> tuple[str, str]:
+        """Return (override_to_pass, display_model_used)."""
+        overrides = {}
+        if task:
+            try:
+                overrides = json.loads(task["model_overrides"] or "{}") or {}
+            except (TypeError, ValueError, IndexError):
+                overrides = {}
+        ov = str(overrides.get(agent_name) or "").strip()
+        if not settings_mod.valid_model_id(ov):
+            ov = ""
+        dm = str((self.settings.get("default_models") or {}).get(agent_name) or "").strip()
+        if not settings_mod.valid_model_id(dm):
+            dm = ""
+        chosen = ov or dm
+        if chosen:
+            return chosen, chosen
+        spec = self.custom.get(agent_name)
+        if spec and spec.get("type") == "openai" and spec.get("model"):
+            return "", str(spec["model"])
+        info = adapters_mod.discover_agent_models(agent_name, self.adapters.get(agent_name), spec)
+        return "", info.get("native_default") or ""
 
     def _emit_event(self, kind: str, payload: dict):
         with self._event_cond:
@@ -647,10 +702,11 @@ class Hub:
             return "打回"
         return "问多多哥"
 
-    def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None, use_worktree: bool = False, verify_cmd: str = "") -> str:
+    def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None, use_worktree: bool = False, verify_cmd: str = "", model_overrides: dict | None = None) -> str:
         title, goal, initiator = str(title).strip(), str(goal).strip(), str(initiator).strip()
         if not title or len(title) > 200 or not goal or len(goal) > 20000 or not initiator or len(initiator) > 100:
             raise ValueError("Invalid title, goal, or initiator")
+        clean_models = settings_mod.validate_model_map(model_overrides)
         max_d, max_t = self._max_discuss_agents(), self._max_task_agents()
         cap = max_d if mode in ("discuss", "arena") else max_t
         if mode not in ("pipeline", "relay", "discuss", "leader", "arena", "auto") or not isinstance(agents, list) or len(set(agents)) != len(agents):
@@ -736,11 +792,12 @@ class Hub:
         elif mode == "arena":
             arena_meta = {"contenders": contenders, "judge": leader, "slots": {c: {"status": "queued"} for c in contenders}, "winner": "", "recommended": ""}
         with self.lock:
+            self._remember_models(clean_models)
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir,worktree_dir,worktree_branch,base_commit,verify_cmd,arena_meta,auto_meta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir,worktree_dir,worktree_branch,base_commit,verify_cmd,arena_meta,auto_meta,model_overrides) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (task_id, title, goal, json.dumps(agents), mode, initiator, "queued", now(), 1 if mode == "discuss" else 0, rounds if mode == "discuss" else 0,
-                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir, worktree_dir, worktree_branch, base_commit, verify_cmd, json.dumps(arena_meta, ensure_ascii=False), json.dumps(auto_meta, ensure_ascii=False)))
+                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir, worktree_dir, worktree_branch, base_commit, verify_cmd, json.dumps(arena_meta, ensure_ascii=False), json.dumps(auto_meta, ensure_ascii=False), json.dumps(clean_models, ensure_ascii=False)))
                 if git_note: self.db.execute("UPDATE tasks SET git_note=? WHERE id=?", (git_note, task_id))
                 if names and mode != "discuss": self.db.execute("UPDATE tasks SET files=? WHERE id=?", (json.dumps(names), task_id))
                 if names and mode == "discuss":
@@ -1238,6 +1295,10 @@ class Hub:
             prompt = self._owner(prompt)
             def save_pid(pid):
                 with self.lock: self.db.execute("UPDATE messages SET pid=? WHERE id=?", (pid, mid))
+            run_model, display_model = self._resolve_model(task, name)
+            if display_model:
+                with self.lock:
+                    self.db.execute("UPDATE messages SET model_used=? WHERE id=?", (display_model, mid))
             kwargs = {"pid_callback": save_pid}
             if task["mode"] == "discuss": kwargs["timeout"] = 240
             if project_dir:
@@ -1245,6 +1306,8 @@ class Hub:
                 kwargs["project_dir"] = Path(project_dir)
             if images and self._vision(name): kwargs["images"] = images
             if getattr(self.adapters[name].run, "__func__", None) is Adapter.run:
+                if run_model:
+                    kwargs["model"] = run_model
                 stream_file = workdir / f"{mid}.stream.json"
                 def on_stream(text: str, activity: str, tools: list | tuple = ()):
                     item = {"mid": mid, "task_id": task_id, "agent": name, "text": text, "activity": activity, "tools": list(tools), "updated_at": time.time()}
@@ -1507,14 +1570,18 @@ class Hub:
     def _persona_of(self, name: str) -> str:
         return str((self.settings.get("personas") or {}).get(name) or "").strip()
 
-    def _caps(self, name: str) -> str:
+    def _caps(self, name: str, task=None) -> str:
         role = self._persona_of(name)
+        _, active_m = self._resolve_model(task, name)
+        m_tag = f"（当前选用模型：{active_m}）" if active_m else ""
         role_note = f"（当前岗位角色：{role[:140]}）" if role else ""
-        if name in LEADER_CAPS: return LEADER_CAPS[name] + role_note
+        if name in LEADER_CAPS: return LEADER_CAPS[name] + m_tag + role_note
         spec = self.custom.get(name)
-        if not spec: return name + role_note
+        if not spec: return name + m_tag + role_note
+        if spec.get("type") == "cli":
+            return f"{name}（显示名 {spec['label']}）：命令行订阅 AI。{spec.get('caps') or '通用 AI'}" + m_tag + role_note
         return (f"{name}（显示名 {spec['label']}）：{spec.get('caps') or '通用 AI'}。没有任何工具：不能读写文件、不能联网、不能运行命令，"
-                "只能根据提示里给它的文字写文字；开发模式下平台会把它的回复存成项目里的 Markdown 文件，也会把项目里现有的 Markdown 文档附给它。" + role_note)
+                "只能根据提示里给它的文字写文字；开发模式下平台会把它的回复存成项目里的 Markdown 文件，也会把项目里现有的 Markdown 文档附给它。" + m_tag + role_note)
 
     # ---------------------------------------------------------------- settings & custom AIs
     def settings_view(self) -> dict:
@@ -1531,6 +1598,7 @@ class Hub:
         else:
             owner, root, forbidden = self.settings["owner_name"], str(self.dev_root), self.settings["forbidden_paths"]
         personas = settings_mod.validate_personas(data["personas"]) if "personas" in data else dict(self.settings.get("personas") or {})
+        default_models = settings_mod.validate_model_map(data["default_models"]) if "default_models" in data else dict(self.settings.get("default_models") or {})
         if any(k in data for k in ("max_discuss_agents", "max_task_agents", "max_rework")):
             max_d, max_t, max_r = settings_mod.validate_limits(
                 data.get("max_discuss_agents", self._max_discuss_agents()),
@@ -1544,8 +1612,10 @@ class Hub:
         elif data.get("clear_webhook") is True:
             settings_mod.save_webhook("")
         with self.lock:
+            self._remember_models(default_models)
             self.settings.update(
                 owner_name=owner, dev_root=root, forbidden_paths=forbidden, personas=personas,
+                default_models=default_models,
                 max_discuss_agents=max_d, max_task_agents=max_t, max_rework=max_r,
             )
             settings_mod.save(self.settings)
@@ -1600,7 +1670,30 @@ class Hub:
         except subprocess.TimeoutExpired:
             raise ValueError("获取模型列表超时，请手填模型名")
         if p.returncode != 0: raise ValueError((p.stderr.strip().splitlines() or ["获取模型列表失败"])[-1][:200])
-        return {"models": [m for m in p.stdout.splitlines() if m.strip()][:500]}
+        ids = [m for m in p.stdout.splitlines() if m.strip()][:500]
+        if name:
+            adapters_mod._DISCOVERED_MODELS[f"api:{name}"] = [{"id": i, "label": i} for i in ids[:150]]
+        return {"models": ids}
+
+    def discover_agent_models(self, name: str) -> dict:
+        if name not in self.adapters:
+            raise ValueError(f"未知的 AI 成员：{name}")
+        spec = self.custom.get(name)
+        if spec and spec.get("type") == "openai":
+            res = self.list_models({
+                "name": name,
+                "base_url": spec["base_url"],
+                "protocol": spec.get("protocol") or "openai",
+                "auth": spec.get("auth") or "bearer",
+            })
+            saved = list((self.settings.get("saved_models") or {}).get(name) or [])
+            info = adapters_mod.discover_agent_models(name, self.adapters.get(name), spec, saved_ids=saved, live_refresh=False)
+            self._emit_event("refresh", {})
+            return {"agent": name, "count": len(res.get("models") or []), **info}
+        saved = list((self.settings.get("saved_models") or {}).get(name) or [])
+        info = adapters_mod.discover_agent_models(name, self.adapters.get(name), spec, saved_ids=saved, live_refresh=True)
+        self._emit_event("refresh", {})
+        return {"agent": name, "count": len(info.get("models") or []), **info}
 
     def delete_custom_agent(self, name: str) -> dict:
         with self.lock:
@@ -1650,7 +1743,7 @@ class Hub:
 
     def _plan_prompt(self, task, feedback: str = "") -> str:
         team = self._team(task)
-        caps = "\n".join(f"- {self._caps(a)}" for a in team)
+        caps = "\n".join(f"- {self._caps(a, task)}" for a in team)
         scap = self._subtask_cap()
         return (f"你是这个任务的 Leader（负责人）：先把任务拆成子任务、分给团队成员，之后逐个验收，最后写验收报告。现在做第一步：拆分计划。\n\n"
                 f"{self._leader_ctx(task)}\n\n团队成员与能力（只能用这些编号分配）：\n{caps}\n\n"
@@ -2189,7 +2282,7 @@ class Hub:
         for a in pool:
             persona = self._persona_of(a)
             p_tag = f"；岗位人设：{persona[:80]}" if persona else ""
-            caps_lines.append(f"- {self._caps(a)}{p_tag}")
+            caps_lines.append(f"- {self._caps(a, task)}{p_tag}")
         ws = self._workspace_brief(task["project_dir"])
         scap = self._subtask_cap()
         return (
@@ -2774,6 +2867,10 @@ class Hub:
         d["agents"] = json.loads(d["agents"] or "[]")
         d["enabled"] = bool(d["enabled"])
         d["use_worktree"] = bool(d["use_worktree"])
+        try:
+            d["model_overrides"] = json.loads(d.get("model_overrides") or "{}") or {}
+        except (TypeError, ValueError):
+            d["model_overrides"] = {}
         d["spec_label"] = extras.describe_schedule(d["spec"])
         return d
 
@@ -2807,15 +2904,17 @@ class Hub:
         if verify_cmd and not pdir:
             raise ValueError("只有填写了项目目录才能配置自动验收命令")
         spec = extras.validate_schedule_spec(data.get("spec") or "")
+        clean_models = settings_mod.validate_model_map(data.get("model_overrides"))
         next_ts = extras.compute_next_run(spec)
         sid = uuid.uuid4().hex[:16]
         with self.lock:
             for a in agents + ([leader] if leader and leader not in agents else []):
                 if a not in self.adapters:
                     raise ValueError(f"未知的 AI 成员：{a}")
+            self._remember_models(clean_models)
             self.db.execute(
-                "INSERT INTO schedules(id,title,goal,agents,mode,leader,project_dir,use_worktree,verify_cmd,spec,enabled,next_run_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (sid, title, goal, json.dumps(agents), mode, leader, pdir, 1 if data.get("use_worktree") else 0, verify_cmd, spec, 1, next_ts, now()),
+                "INSERT INTO schedules(id,title,goal,agents,mode,leader,project_dir,use_worktree,verify_cmd,spec,enabled,next_run_at,created_at,model_overrides) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, title, goal, json.dumps(agents), mode, leader, pdir, 1 if data.get("use_worktree") else 0, verify_cmd, spec, 1, next_ts, now(), json.dumps(clean_models, ensure_ascii=False)),
             )
             row = self.db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
             out = self._format_schedule(row)
@@ -2843,6 +2942,10 @@ class Hub:
 
     def _spawn_scheduled_task(self, row) -> str:
         agents = json.loads(row["agents"] or "[]")
+        try:
+            m_ov = json.loads(row["model_overrides"] or "{}") or {}
+        except (TypeError, ValueError, IndexError):
+            m_ov = {}
         stamp = datetime.now().astimezone().strftime("%m-%d %H:%M")
         t_title = f"{row['title'][:170]} · {stamp}"
         tid = self.create_task(
@@ -2855,6 +2958,7 @@ class Hub:
             leader=row["leader"] or None,
             use_worktree=bool(row["use_worktree"]),
             verify_cmd=row["verify_cmd"] or "",
+            model_overrides=m_ov,
         )
         with self.lock:
             self.db.execute("UPDATE schedules SET last_run_at=?,last_task_id=? WHERE id=?", (now(), tid, row["id"]))
@@ -3145,6 +3249,8 @@ class Hub:
                     tok_totals[r["to_agent"]] = tok_totals.get(r["to_agent"], 0) + int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
                 except ValueError:
                     pass
+            def_models = self.settings.get("default_models") or {}
+            saved_models = self.settings.get("saved_models") or {}
             for a in agents:
                 if a["name"] in self.active and a["status"] == "available": a["status"] = "busy"
                 spec = self.custom.get(a["name"])
@@ -3153,6 +3259,12 @@ class Hub:
                 a["vision"] = self._vision(a["name"])
                 a["persona"] = self._persona_of(a["name"])
                 if spec: a["kind"] = spec["type"]
+                m_info = adapters_mod.discover_agent_models(
+                    a["name"], self.adapters.get(a["name"]), spec, saved_ids=saved_models.get(a["name"]) or (), live_refresh=False
+                )
+                a["models"] = m_info["models"]
+                a["native_default"] = m_info["native_default"]
+                a["default_model"] = str(def_models.get(a["name"]) or "")
                 sr = stat_rows.get(a["name"]) or {}
                 calls = int(sr.get("calls") or 0)
                 ok_cnt = int(sr.get("ok") or 0)
@@ -3417,7 +3529,7 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             if path == "/api/tasks":
                 raw_agents = data.get("agents") if "agents" in data else ([] if data.get("mode") == "auto" else None)
-                result = {"id": self.hub.create_task(data["title"], data["goal"], raw_agents, data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "")}
+                result = {"id": self.hub.create_task(data["title"], data["goal"], raw_agents, data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "", data.get("model_overrides"))}
             elif path.startswith("/api/tasks/") and path.endswith("/git"):
                 result = self.hub.task_git_action(path.split("/")[3], data)
             elif path.endswith("/reply"):
@@ -3458,6 +3570,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.hub.save_custom_agent(data)
             elif path == "/api/agents/models":
                 result = self.hub.list_models(data)
+            elif path.startswith("/api/agents/") and path.endswith("/discover_models"):
+                result = self.hub.discover_agent_models(path.split("/")[3])
             elif path.startswith("/api/agents/custom/") and path.endswith("/delete"):
                 result = self.hub.delete_custom_agent(path.split("/")[4])
             elif path.endswith("/say"):

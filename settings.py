@@ -28,10 +28,17 @@ DEFAULTS = {
     "forbidden_paths": [],
     "custom_agents": [],
     "personas": {},
+    "default_models": {},
+    "saved_models": {},
     "max_discuss_agents": 6,
     "max_task_agents": 8,
     "max_rework": 4,
 }
+
+
+def valid_model_id(val: str) -> bool:
+    s = str(val or "").strip()
+    return bool(s) and not s.startswith("-") and bool(MODEL_RE.fullmatch(s))
 
 
 def config_dir() -> Path:
@@ -56,6 +63,25 @@ def load() -> dict:
     data["custom_agents"] = [a for a in data.get("custom_agents") or [] if isinstance(a, dict) and NAME_RE.fullmatch(str(a.get("name", ""))) and a["name"] not in BUILTIN]
     raw_p = data.get("personas")
     data["personas"] = {str(k): str(v).strip()[:1000] for k, v in (raw_p.items() if isinstance(raw_p, dict) else []) if NAME_RE.fullmatch(str(k)) and str(v).strip()}
+    raw_dm = data.get("default_models")
+    data["default_models"] = {
+        str(k): str(v).strip()
+        for k, v in (raw_dm.items() if isinstance(raw_dm, dict) else [])
+        if NAME_RE.fullmatch(str(k)) and valid_model_id(str(v))
+    }
+    raw_sm = data.get("saved_models")
+    clean_sm: dict[str, list[str]] = {}
+    if isinstance(raw_sm, dict):
+        for k, vals in raw_sm.items():
+            if NAME_RE.fullmatch(str(k)) and isinstance(vals, list):
+                picked: list[str] = []
+                for item in vals[:80]:
+                    s = str(item or "").strip()
+                    if valid_model_id(s) and s not in picked:
+                        picked.append(s)
+                if picked:
+                    clean_sm[str(k)] = picked
+    data["saved_models"] = clean_sm
     try:
         data["max_discuss_agents"] = max(2, min(16, int(data.get("max_discuss_agents") or 6)))
     except (TypeError, ValueError):
@@ -237,6 +263,27 @@ def validate_personas(raw) -> dict[str, str]:
     return out
 
 
+def validate_model_map(raw, allow_empty: bool = True) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("模型选择数据格式错误")
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        name = str(k or "").strip().lower()
+        val = str(v or "").strip()
+        if not NAME_RE.fullmatch(name):
+            raise ValueError(f"无效的 AI 编号：{name}")
+        if not val:
+            if allow_empty:
+                continue
+            raise ValueError(f"{name} 的模型名不能为空")
+        if not valid_model_id(val):
+            raise ValueError(f"{name} 的模型名格式无效（不能有空格或以 - 开头）：{val[:40]}")
+        out[name] = val
+    return out
+
+
 def public_view(data: dict) -> dict:
     """What the UI may see: never the key or full webhook token itself."""
     agents = []
@@ -249,6 +296,8 @@ def public_view(data: dict) -> dict:
             "custom_agents": agents, "builtin": list(BUILTIN), "config_dir": str(config_dir()),
             "has_webhook": bool(wh), "webhook_hint": _mask_webhook(wh),
             "personas": dict(data.get("personas") or {}),
+            "default_models": dict(data.get("default_models") or {}),
+            "saved_models": dict(data.get("saved_models") or {}),
             "persona_presets": extras.PERSONA_PRESETS,
             "max_discuss_agents": int(data.get("max_discuss_agents") or 6),
             "max_task_agents": int(data.get("max_task_agents") or 8),

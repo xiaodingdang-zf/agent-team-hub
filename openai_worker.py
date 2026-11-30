@@ -323,7 +323,8 @@ def main() -> int:
     except FileNotFoundError: return fail(10, "还没有填 API Key")
     except (OSError, UnicodeError, ValueError): return fail(10, "API Key 文件有问题（需要权限 600）")
     if opts["list"]: return list_models(opts, key, url)
-    model, prompt_path, image_paths = rest[2], Path(rest[3]), rest[4:]
+    override_m = os.environ.get("HUB_MODEL_OVERRIDE", "").strip()
+    model, prompt_path, image_paths = override_m or rest[2], Path(rest[3]), rest[4:]
     try:
         images = load_images(image_paths)
     except (OSError, ValueError):

@@ -283,7 +283,9 @@ def plan_text(payload) -> tuple[str, str]:
 def run_plan(cfg: dict, prompt: str, images: list | None = None) -> int:
     key = cfg["MINIMAX_API_KEY"]
     bases = (cfg["MINIMAX_BASE_URL"],) if cfg.get("MINIMAX_BASE_URL") else PLAN_BASE_URLS
-    models = (cfg["MINIMAX_MODEL"],) if cfg.get("MINIMAX_MODEL") else (VISION_MODELS if images else PLAN_MODELS)
+    override = os.environ.get("HUB_MODEL_OVERRIDE", "").strip()
+    chosen = override or cfg.get("MINIMAX_MODEL") or ""
+    models = (chosen,) if chosen else (VISION_MODELS if images else PLAN_MODELS)
     last_net = False
     for base in bases:
         for model in models:
@@ -312,8 +314,9 @@ def run_plan(cfg: dict, prompt: str, images: list | None = None) -> int:
 
 # ---------- payg mode (legacy chatcompletion_v2) ----------
 
-def post(key: str, messages: list, budget: int):
-    data = json.dumps({"model": MODEL, "messages": messages, "stream": False,
+def post(key: str, messages: list, budget: int, model: str = ""):
+    use_model = os.environ.get("HUB_MODEL_OVERRIDE", "").strip() or model or MODEL
+    data = json.dumps({"model": use_model, "messages": messages, "stream": False,
                        "max_completion_tokens": budget}, ensure_ascii=False).encode()
     request = urllib.request.Request(PAYG_URL, data=data, headers={
         "Authorization": "Bearer " + key, "Content-Type": "application/json"}, method="POST")
@@ -344,12 +347,13 @@ def final_text(payload) -> tuple[str, str]:
 
 def run_payg(cfg: dict, prompt: str) -> int:
     key = cfg["MINIMAX_API_KEY"]
+    cfg_m = cfg.get("MINIMAX_MODEL") or ""
     messages = [{"role": "user", "content": prompt}]
-    payload = post(key, messages, MAX_COMPLETION_TOKENS)
+    payload = post(key, messages, MAX_COMPLETION_TOKENS, cfg_m)
     if isinstance(payload, int): return payload
     content, problem = final_text(payload)
     if problem:
-        payload = post(key, [{"role": "system", "content": RETRY_HINT}] + messages, RETRY_COMPLETION_TOKENS)
+        payload = post(key, [{"role": "system", "content": RETRY_HINT}] + messages, RETRY_COMPLETION_TOKENS, cfg_m)
         if isinstance(payload, int): return payload
         content, problem = final_text(payload)
         if problem: return fail(12, problem + "（已自动重试一次）")
