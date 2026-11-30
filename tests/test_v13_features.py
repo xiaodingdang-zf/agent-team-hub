@@ -451,6 +451,187 @@ class V13FeaturesTests(unittest.TestCase):
         finally:
             hub.close()
 
+    def test_auto_complexity_triage_serial_parallel_dag_arena_and_failover(self):
+        ads = {
+            "claude": Adapter("claude", ["/bin/echo", "ok"]),
+            "codex": Adapter("codex", ["/bin/echo", "ok"]),
+            "minimax": Adapter("minimax", ["/bin/echo", "ok"]),
+        }
+        for ad in ads.values():
+            ad.check = lambda: ("available", "ready")
+        hub = Hub(self.root / "hub_auto", ads)
+        hub.dev_root = self.dev_root
+        hub.thread.join if False else None
+        hub.stop_event.set()
+        if hub.thread:
+            hub.thread.join(timeout=2)
+            hub.thread = None
+        hub.stop_event.clear()
+        try:
+            # Case 1: Zero-config empty agents=[] -> Router failovers from claude to codex -> L1 single
+            def fail_claude(prompt, workdir, **kw):
+                return Result("failed", "", "rate limited", 0.01)
+
+            codex_calls = []
+
+            def run_codex_l1(prompt, workdir, **kw):
+                codex_calls.append(prompt)
+                if "首席调度架构师" in prompt:
+                    return Result(
+                        "done",
+                        '问题简单明确，直接由 minimax 单步回答即可。\n```json\n{"level":"L1","strategy":"single","reason":"单一文案需求，单兵直出最快","leader":"codex","agents":["minimax"]}\n```',
+                        "",
+                        0.01,
+                    )
+                return Result("done", "codex fallback", "", 0.01)
+
+            ads["claude"].run = fail_claude
+            ads["codex"].run = run_codex_l1
+            ads["minimax"].run = lambda p, w, **kw: Result("done", "L1 单兵最终交付正文", "", 0.01)
+
+            tid1 = hub.create_task("写一句标语", "帮产品写一句简洁有力的 Slogan", [], "auto")
+            # Step 1: claude triage fails -> auto-failover queues codex triage!
+            m_t1 = hub.db.execute("SELECT id, to_agent, kind FROM messages WHERE task_id=? AND status='queued'", (tid1,)).fetchone()
+            self.assertEqual((m_t1["to_agent"], m_t1["kind"]), ("claude", "triage"))
+            hub._execute(m_t1["id"])
+            m_t2 = hub.db.execute("SELECT id, to_agent, kind FROM messages WHERE task_id=? AND status='queued'", (tid1,)).fetchone()
+            self.assertIsNotNone(m_t2, "Must automatically failover triage to next available agent (codex)")
+            self.assertEqual((m_t2["to_agent"], m_t2["kind"]), ("codex", "triage"))
+            hub._execute(m_t2["id"])
+
+            # Verify morphed to pipeline with single agent ['minimax']
+            t1 = hub.db.execute("SELECT mode, agents, auto_meta FROM tasks WHERE id=?", (tid1,)).fetchone()
+            self.assertEqual(t1["mode"], "pipeline")
+            self.assertEqual(json.loads(t1["agents"]), ["minimax"])
+            am1 = json.loads(t1["auto_meta"])
+            self.assertEqual((am1["level"], am1["strategy"], am1["routed"]), ("L1", "single", True))
+            m_w1 = hub.db.execute("SELECT id, to_agent FROM messages WHERE task_id=? AND status='queued'", (tid1,)).fetchone()
+            self.assertEqual(m_w1["to_agent"], "minimax")
+            hub._execute(m_w1["id"])
+            self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid1,)).fetchone()[0], "done")
+
+            # Case 2: L3 Parallel + Serial DAG in ONE pass (inline subtasks with depends_on: [] + [1, 2])
+            def run_claude_dag(prompt, workdir, **kw):
+                if "首席调度架构师" in prompt:
+                    plan_json = {
+                        "level": "L3",
+                        "strategy": "dag",
+                        "reason": "前两项无依赖可并行推进，第 3 项汇总集成",
+                        "leader": "claude",
+                        "agents": ["claude"],  # Intentionally omit codex/minimax here to verify subtask agent auto-merge!
+                        "subtasks": [
+                            {"title": "后端接口", "agent": "codex", "instructions": "实现 API", "acceptance": "有接口实现", "depends_on": []},
+                            {"title": "宣传文案", "agent": "minimax", "instructions": "写发布说明", "acceptance": "有完整文案", "depends_on": []},
+                            {"title": "联调总检", "agent": "codex", "instructions": "核对接口与文案一致", "acceptance": "核对完成", "depends_on": [1, 2]},
+                        ],
+                    }
+                    return Result("done", "评估为 L3 串并联架构。\n```json\n" + json.dumps(plan_json, ensure_ascii=False) + "\n```", "", 0.01)
+                if "现在验收子任务" in prompt:
+                    return Result("done", "验收：通过\n已核对无误。", "", 0.01)
+                return Result("done", "## 交付物\n全部通过。", "", 0.01)
+
+            ads["claude"].run = run_claude_dag
+            ads["codex"].run = lambda p, w, **kw: Result("done", "codex 已完成代码与联调交付", "", 0.01)
+            ads["minimax"].run = lambda p, w, **kw: Result("done", "minimax 已完成发布说明文案", "", 0.01)
+
+            tid3 = hub.create_task("全栈功能与文档", "同时做接口和文案，最后联调", [], "auto")
+            m_tri3 = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued'", (tid3,)).fetchone()[0]
+            hub._execute(m_tri3)
+
+            t3 = hub.db.execute("SELECT mode, agents, auto_meta FROM tasks WHERE id=?", (tid3,)).fetchone()
+            self.assertEqual(t3["mode"], "leader")
+            self.assertEqual(set(json.loads(t3["agents"])), {"claude", "codex", "minimax"})
+            # Subtask 1 (codex) and Subtask 2 (minimax) must BOTH be queued in parallel right away, while Subtask 3 waits!
+            parallel_q = hub.db.execute("SELECT to_agent, sub_index FROM messages WHERE task_id=? AND status='queued' ORDER BY sub_index", (tid3,)).fetchall()
+            self.assertEqual([(r["to_agent"], r["sub_index"]) for r in parallel_q], [("codex", 0), ("minimax", 1)])
+
+            # Drain rest of L3 DAG task to completion
+            for _ in range(12):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1", (tid3,)).fetchone()
+                if not nxt:
+                    break
+                hub._execute(nxt[0])
+            self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid3,)).fetchone()[0], "done")
+
+            # Case 3: L4 Multi-Worktree Arena PK dynamically provisioned from mode="auto" + use_worktree=True
+            proj4 = self.dev_root / "auto-arena-proj"
+            proj4.mkdir()
+            (proj4 / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+
+            def run_claude_arena(prompt, workdir, **kw):
+                if "首席调度架构师" in prompt:
+                    return Result(
+                        "done",
+                        '属于高风险核心算法选型，启用双路隔离 PK。\n```json\n{"level":"L4","strategy":"arena","reason":"多方案独立沙盒并行验证选优","leader":"claude","agents":["claude","codex"]}\n```',
+                        "",
+                        0.01,
+                    )
+                if "你是本场【同题竞技场】的裁判" in prompt:
+                    return Result("done", "推荐方案：codex\n\n| 选手 | 结论 |\n|---|---|\n| codex | 最优 |", "", 0.01)
+                pdir = kw.get("project_dir")
+                if pdir:
+                    (Path(pdir) / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+                return Result("done", "claude 方案完成", "", 0.01)
+
+            def run_codex_arena(prompt, workdir, **kw):
+                pdir = kw.get("project_dir")
+                if pdir:
+                    (Path(pdir) / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+                return Result("done", "codex 方案完成", "", 0.01)
+
+            ads["claude"].run = run_claude_arena
+            ads["codex"].run = run_codex_arena
+
+            tid4 = hub.create_task("算法比稿", "给出最优实现", ["claude", "codex"], "auto", project_dir=str(proj4), use_worktree=True)
+            # Triage step must NOT touch proj4 and must dynamically create 2 isolated worktrees
+            hub._execute(hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued'", (tid4,)).fetchone()[0])
+            t4 = hub.db.execute("SELECT mode, arena_meta, auto_meta FROM tasks WHERE id=?", (tid4,)).fetchone()
+            self.assertEqual(t4["mode"], "arena")
+            slots = json.loads(t4["arena_meta"])["slots"]
+            self.assertTrue(Path(slots["claude"]["worktree_dir"]).is_dir())
+            self.assertTrue(Path(slots["codex"]["worktree_dir"]).is_dir())
+            self.assertNotEqual(slots["claude"]["worktree_dir"], slots["codex"]["worktree_dir"])
+
+            # Run both arena contenders + judge, then adopt recommended winner (codex) and verify Squash merge into proj4!
+            for _ in range(5):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1", (tid4,)).fetchone()
+                if not nxt:
+                    break
+                hub._execute(nxt[0])
+            self.assertEqual(hub.db.execute("SELECT status, pending_kind FROM tasks WHERE id=?", (tid4,)).fetchone()[:], ("waiting_user", "arena"))
+            hub.step_action(tid4, "recommend", "")
+            self.assertEqual(hub.db.execute("SELECT status, merge_status FROM tasks WHERE id=?", (tid4,)).fetchone()[:], ("done", "merged"))
+            self.assertEqual((proj4 / "app.py").read_text(encoding="utf-8"), "VALUE = 42\n")
+
+            # Case 4: L2 Serial Pipeline (claude -> minimax) + Malformed JSON fallback resilience
+            ads["claude"].run = lambda p, w, **kw: (
+                Result("done", '走两步串行。\n```json\n{"level":"L2","strategy":"pipeline","reason":"先架构设计再润色总结","agents":["claude","minimax"]}\n```', "", 0.01)
+                if "首席调度架构师" in p
+                else Result("done", "第一步核心架构要点：WAL + Worktree", "", 0.01)
+            )
+            seen_step2 = []
+            ads["minimax"].run = lambda p, w, **kw: (seen_step2.append(p) or Result("done", "第二步润色终稿", "", 0.01))
+            tid2 = hub.create_task("方案与润色", "设计方案并润色", [], "auto")
+            for _ in range(4):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1", (tid2,)).fetchone()
+                if not nxt:
+                    break
+                hub._execute(nxt[0])
+            self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid2,)).fetchone()[0], "done")
+            self.assertTrue(seen_step2 and "WAL + Worktree" in seen_step2[0], "Step 2 must receive Step 1 output in L2 pipeline")
+
+            # Malformed non-JSON triage output must deterministically fall back without crashing
+            ads["claude"].run = lambda p, w, **kw: Result("done", "我觉得这题很简单，不用输出 JSON 也能直接做。", "", 0.01)
+            tid_fb = hub.create_task("容错测试", "简短目标", ["claude"], "auto")
+            for _ in range(3):
+                nxt = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1", (tid_fb,)).fetchone()
+                if not nxt:
+                    break
+                hub._execute(nxt[0])
+            self.assertEqual(hub.db.execute("SELECT status FROM tasks WHERE id=?", (tid_fb,)).fetchone()[0], "done")
+        finally:
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()

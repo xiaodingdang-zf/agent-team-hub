@@ -359,7 +359,7 @@ class Hub:
                       "leader": "TEXT NOT NULL DEFAULT ''", "plan": "TEXT NOT NULL DEFAULT ''", "files": "TEXT NOT NULL DEFAULT '[]'", "plan_index": "INTEGER NOT NULL DEFAULT 0", "source_chat": "TEXT NOT NULL DEFAULT ''",
                       "worktree_dir": "TEXT NOT NULL DEFAULT ''", "worktree_branch": "TEXT NOT NULL DEFAULT ''", "base_commit": "TEXT NOT NULL DEFAULT ''",
                       "verify_cmd": "TEXT NOT NULL DEFAULT ''", "merge_status": "TEXT NOT NULL DEFAULT ''", "arena_meta": "TEXT NOT NULL DEFAULT '{}'",
-                      "agent_sessions": "TEXT NOT NULL DEFAULT '{}'", "archived": "INTEGER NOT NULL DEFAULT 0"},
+                      "auto_meta": "TEXT NOT NULL DEFAULT '{}'", "agent_sessions": "TEXT NOT NULL DEFAULT '{}'", "archived": "INTEGER NOT NULL DEFAULT 0"},
             "messages": {"round": "INTEGER NOT NULL DEFAULT 0", "speaker": "TEXT", "visible_transcript_hash": "TEXT", "event_at": "REAL", "attachments": "TEXT NOT NULL DEFAULT '[]'", "kind": "TEXT NOT NULL DEFAULT ''", "sub_index": "INTEGER NOT NULL DEFAULT -1",
                          "verify_result": "TEXT NOT NULL DEFAULT ''", "usage_json": "TEXT NOT NULL DEFAULT ''", "tools_json": "TEXT NOT NULL DEFAULT '[]'", "pinned": "INTEGER NOT NULL DEFAULT 0"},
         }.items():
@@ -437,6 +437,55 @@ class Hub:
 
     def _save_arena(self, task_id: str, meta: dict):
         self.db.execute("UPDATE tasks SET arena_meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), task_id))
+
+    @staticmethod
+    def _auto_of(task) -> dict:
+        try:
+            d = json.loads(task["auto_meta"] or "{}")
+            return d if isinstance(d, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _save_auto(self, task_id: str, meta: dict):
+        self.db.execute("UPDATE tasks SET auto_meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), task_id))
+
+    def _pick_router_agent(self, pool: list[str], preferred: str = "", has_dev: bool = False) -> str:
+        if preferred and preferred in pool:
+            return preferred
+        tool_agents = [a for a in pool if not self._toolless(a)]
+        for fav in ("claude", "codex", "gemini"):
+            if fav in tool_agents:
+                return fav
+        if tool_agents:
+            return tool_agents[0]
+        for fav in ("claude", "codex", "deepseek", "kimi", "qwen", "glm", "minimax"):
+            if fav in pool:
+                return fav
+        return pool[0]
+
+    @staticmethod
+    def _workspace_brief(project_dir: str) -> str:
+        if not project_dir:
+            return ""
+        root = Path(project_dir)
+        if not root.is_dir():
+            return f"开发项目目录（将自动创建）：{project_dir}"
+        skip = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
+        entries: list[str] = []
+        try:
+            for p in sorted(root.iterdir(), key=lambda x: x.name):
+                if p.name in skip or p.name.startswith(".agent-team-hub"):
+                    continue
+                if p.is_file():
+                    entries.append(p.name)
+                elif p.is_dir():
+                    sub = [c.name for c in sorted(p.iterdir(), key=lambda x: x.name)[:10] if c.name not in skip]
+                    entries.append(f"{p.name}/ ({', '.join(sub[:5])}{'…' if len(sub) > 5 else ''})")
+                if len(entries) >= 28:
+                    break
+        except OSError:
+            pass
+        return f"开发项目目录：{project_dir}\n目录结构概览：{'、'.join(entries) if entries else '（空目录）'}"
 
     def _recover_running(self):
         with self.lock:
@@ -604,7 +653,10 @@ class Hub:
             raise ValueError("Invalid title, goal, or initiator")
         max_d, max_t = self._max_discuss_agents(), self._max_task_agents()
         cap = max_d if mode in ("discuss", "arena") else max_t
-        if mode not in ("pipeline", "relay", "discuss", "leader", "arena") or not agents or len(set(agents)) != len(agents):
+        if mode not in ("pipeline", "relay", "discuss", "leader", "arena", "auto") or not isinstance(agents, list) or len(set(agents)) != len(agents):
+            raise ValueError("Invalid mode or agent list")
+        auto_all_pool = False
+        if mode != "auto" and not agents:
             raise ValueError("Invalid mode or agent list")
         if len(agents) > cap:
             raise ValueError(f"当前模式最多选 {cap} 位 AI（可在右上角「设置」里调高上限）")
@@ -625,7 +677,8 @@ class Hub:
         elif mode == "arena":
             if not leader: leader = contenders[0]
             if leader not in agents: agents = list(agents) + [leader]
-        elif leader: raise ValueError("Only Leader mode takes a leader")
+        elif mode != "auto" and leader:
+            raise ValueError("Only Leader mode takes a leader")
         source_chat = str(source_chat or "").strip()
         if source_chat and (mode == "discuss" or not TASK_ID.fullmatch(source_chat)): raise ValueError("Invalid source chat")
         project_dir = validate_project_dir(project_dir, self.dev_root, (ROOT, self.root), create=False) if mode != "discuss" else ""
@@ -637,14 +690,33 @@ class Hub:
         with self.lock:
             if task_id and self.db.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone(): raise ValueError("Task id exists")
             if names: self.attachment_paths(task_id, names)
-            for name in agents:
-                row = self.db.execute("SELECT status FROM agents WHERE name=?", (name,)).fetchone()
-                if name not in self.adapters or not row or row["status"] in ("manual", "unavailable", "needs_login"):
-                    raise ValueError(f"Agent {name} is unavailable")
+            if mode == "auto" and not agents:
+                auto_all_pool = True
+                agents = [
+                    r["name"]
+                    for r in self.db.execute("SELECT name, status FROM agents ORDER BY name")
+                    if r["name"] in self.adapters and r["status"] in ("available", "busy")
+                ][:max_t]
+                if not agents:
+                    raise ValueError("当前没有可用的 AI 成员，请先在「设置」中添加或登录至少一位 AI")
+            else:
+                for name in agents:
+                    row = self.db.execute("SELECT status FROM agents WHERE name=?", (name,)).fetchone()
+                    if name not in self.adapters or not row or row["status"] in ("manual", "unavailable", "needs_login"):
+                        raise ValueError(f"Agent {name} is unavailable")
+            if mode == "auto":
+                leader = self._pick_router_agent(agents, leader, bool(project_dir))
+                if leader not in agents:
+                    agents = list(agents) + [leader]
             task_id, message_id = task_id or uuid.uuid4().hex, uuid.uuid4().hex
         git_note = ""
         worktree_dir = worktree_branch = base_commit = ""
         arena_meta: dict = {}
+        auto_meta: dict = (
+            {"requested": True, "routed": False, "auto_all": auto_all_pool, "pool": list(agents), "router": leader, "tried": [leader], "use_worktree": bool(use_worktree)}
+            if mode == "auto"
+            else {}
+        )
         if project_dir:
             Path(project_dir).mkdir(parents=True, exist_ok=True)
             git_note = ensure_project_repo(project_dir)
@@ -658,7 +730,7 @@ class Hub:
                     slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
                 arena_meta = {"contenders": contenders, "judge": leader, "slots": slots, "winner": "", "recommended": ""}
                 git_note = f"竞技场隔离沙盒：已为 {', '.join(contenders)} 各创建独立 Git Worktree 分支并行开发，互不干扰"
-            elif use_worktree:
+            elif use_worktree and mode != "auto":
                 wt = git_ops.create_worktree(project_dir, self.root, task_id)
                 worktree_dir, worktree_branch, base_commit, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
         elif mode == "arena":
@@ -666,9 +738,9 @@ class Hub:
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir,worktree_dir,worktree_branch,base_commit,verify_cmd,arena_meta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir,worktree_dir,worktree_branch,base_commit,verify_cmd,arena_meta,auto_meta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (task_id, title, goal, json.dumps(agents), mode, initiator, "queued", now(), 1 if mode == "discuss" else 0, rounds if mode == "discuss" else 0,
-                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir, worktree_dir, worktree_branch, base_commit, verify_cmd, json.dumps(arena_meta, ensure_ascii=False)))
+                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir, worktree_dir, worktree_branch, base_commit, verify_cmd, json.dumps(arena_meta, ensure_ascii=False), json.dumps(auto_meta, ensure_ascii=False)))
                 if git_note: self.db.execute("UPDATE tasks SET git_note=? WHERE id=?", (git_note, task_id))
                 if names and mode != "discuss": self.db.execute("UPDATE tasks SET files=? WHERE id=?", (json.dumps(names), task_id))
                 if names and mode == "discuss":
@@ -678,10 +750,15 @@ class Hub:
                     chat = self.db.execute("SELECT * FROM tasks WHERE id=? AND mode='discuss'", (source_chat,)).fetchone()
                     if not chat: raise ValueError("Source chat not found")
                     self.db.execute("UPDATE tasks SET source_chat=? WHERE id=?", (source_chat, task_id))
-                    note = f"本场讨论已整理成任务书，转为任务「{title[:80]}」" + (f"，由 {leader} 担任 Leader 拆活、派活、验收" if mode == "leader" else "") + "。"
+                    note = f"本场讨论已整理成任务书，转为任务「{title[:80]}」" + ("，由系统智能自评复杂度并编排团队" if mode == "auto" else (f"，由 {leader} 担任 Leader 拆活、派活、验收" if mode == "leader" else "")) + "。"
                     self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,round,speaker,output,finished_at,event_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                                     (uuid.uuid4().hex, source_chat, "系统", "", "", "done", 0, chat["round"], "系统", note, now(), time.time()))
-                if mode == "leader":
+                if mode == "auto":
+                    self.db.execute("UPDATE tasks SET leader=? WHERE id=?", (leader, task_id))
+                    row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                    self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                    (message_id, task_id, initiator, leader, self._auto_triage_prompt(row, agents), "queued", 1, 0, "triage", -1))
+                elif mode == "leader":
                     self.db.execute("UPDATE tasks SET leader=? WHERE id=?", (leader, task_id))
                     row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                     self.db.execute("INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -699,7 +776,7 @@ class Hub:
             except Exception:
                 self.db.execute("ROLLBACK")
                 raise
-            if names and mode != "discuss" and project_dir:
+            if names and mode not in ("discuss", "auto") and project_dir:
                 row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if mode == "arena":
                     for c in contenders:
@@ -1139,13 +1216,13 @@ class Hub:
             workdir.mkdir(parents=True, exist_ok=True)
             active_agent = name if (m["kind"] or "") == "arena_work" else ""
             project_dir = self._active_dir(task, active_agent) if task["mode"] != "discuss" else ""
-            if task["mode"] == "arena" and (m["kind"] or "") == "arena_judge":
+            if (task["mode"] == "arena" and (m["kind"] or "") == "arena_judge") or (m["kind"] or "") == "triage":
                 project_dir = ""
             boundary = DEV_BOUNDARY.format(project_dir=project_dir, forbidden="".join(p + " " for p in self.settings["forbidden_paths"])) if project_dir else BOUNDARY
             if project_dir and name == "gemini":
                 boundary += ("【重要】你在本平台以无人值守方式运行，不能运行任何终端命令（包括 ls、cat、git、python 等），一调用就会被自动拒绝并导致本步失败。"
                              "只用读文件、写文件、搜索文件的工具完成工作；需要运行命令才能验证的内容，写明「未验证（需要运行命令）」，照样给出完整结果，不要停下来。")
-            no_ask_kinds = LEADER_KINDS + ("arena_work", "arena_judge")
+            no_ask_kinds = LEADER_KINDS + ("arena_work", "arena_judge", "triage")
             persona = self._persona_of(name)
             persona_block = f"\n【你的专属岗位角色设定】{persona}\n" if persona else ""
             prompt = boundary + persona_block + (ASK_HINT if task["mode"] != "discuss" and (m["kind"] or "") not in no_ask_kinds else "") + f"\nYour role: {name}. Task ID: {task_id}.\nRequest: {m['prompt']}"
@@ -1285,6 +1362,8 @@ class Hub:
             self.db.execute("UPDATE agents SET status='unavailable',detail='Provider rejected this CLI; manually check entry/account',checked_at=? WHERE name=?", (now(), name))
         if task["mode"] == "discuss":
             self._advance_discuss(task, m, status)
+        elif task["mode"] == "auto":
+            self._auto_finish(task, m, status, result.output)
         elif task["mode"] == "arena":
             self._arena_after(task, m, status, result.output)
         elif status != "done" and task["mode"] == "leader":
@@ -2104,6 +2183,265 @@ class Hub:
         )
         self.db.execute("UPDATE tasks SET status='done',finished_at=? WHERE id=?", (now(), task["id"]))
 
+    # ================================================================ Auto Orchestration (Complexity Triage & Dynamic Topology)
+    def _auto_triage_prompt(self, task, pool: list[str]) -> str:
+        caps_lines = []
+        for a in pool:
+            persona = self._persona_of(a)
+            p_tag = f"；岗位人设：{persona[:80]}" if persona else ""
+            caps_lines.append(f"- {self._caps(a)}{p_tag}")
+        ws = self._workspace_brief(task["project_dir"])
+        scap = self._subtask_cap()
+        return (
+            "你是平台的【首席调度架构师】。本步只做「任务复杂度评估 + 自组串并联模型拓扑」，不要在这一步直接执行具体开发。\n\n"
+            f"任务标题：{task['title']}\n任务目标：\n{task['goal']}\n"
+            + (f"\n{ws}\n" if ws else "\n普通模式（无项目目录，交付物为回复正文）。\n")
+            + (f"自动验收门禁命令：{task['verify_cmd']}\n" if task["verify_cmd"] else "")
+            + "\n当前可用候选 AI 池与各自能力边界（只能从这些编号中选人）：\n"
+            + "\n".join(caps_lines)
+            + "\n\n请按以下四档复杂度评估，并选出最经济且高可靠的结构：\n"
+            "- `L1` + `strategy: \"single\"`（轻量单兵直出）：单一明确问答、单文件小修改、短文案或简单脚本，选 1 位最匹配的 AI 一步直接完成（避免过度拆解浪费耗时）。\n"
+            "- `L2` + `strategy: \"pipeline\"`（串行流水线接力）：适合 2–4 个严格先后递进阶段（如：先方案设计 → 再代码实现 → 再审查润色），按顺序选 2–4 位互补 AI 依次传递。\n"
+            f"- `L3` + `strategy: \"dag\"`（复杂工程 · 串并联混合 DAG + 组长验收）：多模块任务，既能拆出无前置依赖的并行子任务（`depends_on: []`），又有汇聚整合节点（如 `depends_on: [1, 2]`），由 `leader` 逐项验收把关。选 `dag` 时请直接一并填好 `subtasks`（1–{scap} 个）。\n"
+            "- `L4` + `strategy: \"arena\"`（高风险/开放设计 · 多路隔离并行比稿 PK）：存在明显架构/算法取舍或比稿需求（且候选池至少 2 位 AI），选 2–4 位 AI 在各自独立隔离环境并行同题实现，再由 `leader` 担任裁判横向对比选优。\n\n"
+            "硬约束：\n"
+            "1. 开发模式下需要读写文件或运行命令的活，绝不能派给「没有工具」的成员。\n"
+            "2. 若候选池只有 1 位成员，禁止选 `arena` 或跨人并行。\n"
+            "3. 先用 1–2 句话简述复杂度判断与选人逻辑，然后只输出一个 ```json 代码块，格式严格如下：\n"
+            '```json\n'
+            '{"level":"L1|L2|L3|L4","strategy":"single|pipeline|dag|arena","reason":"一句话说明评估与串并联依据","leader":"编号","agents":["编号"],'
+            '"subtasks":[{"title":"","agent":"","instructions":"","acceptance":"","depends_on":[]}]}\n'
+            '```\n'
+            "（注：仅 `strategy` 为 `dag` 时需要填 `subtasks`，其余填 `[]` 即可。）"
+        )
+
+    def _parse_auto_triage(self, task, output: str, pool: list[str], router: str) -> dict:
+        blocks = PLAN_BLOCK.findall(output or "")
+        raw = blocks[-1] if blocks else (output[output.find("{"):output.rfind("}") + 1] if "{" in (output or "") else "")
+        preamble = (output or "").split("```")[0].strip()
+        data = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except ValueError:
+                data = None
+
+        def norm_ag(x) -> str:
+            s = str(x or "").strip().lower()
+            return {"antigravity": "gemini"}.get(s, s)
+
+        has_dev = bool(task["project_dir"])
+        if data:
+            strat_raw = str(data.get("strategy") or "").strip().lower()
+            strategy = {"single": "single", "pipeline": "pipeline", "serial": "pipeline", "dag": "dag", "leader": "dag", "parallel": "dag", "arena": "arena", "pk": "arena"}.get(strat_raw, "")
+            level = str(data.get("level") or "").strip().upper()
+            reason = str(data.get("reason") or preamble or "").strip().replace("\n", " ")
+            raw_ags = data.get("agents") if isinstance(data.get("agents"), list) else []
+            ags: list[str] = []
+            for item in raw_ags:
+                na = norm_ag(item)
+                if na in pool and na not in ags:
+                    ags.append(na)
+            if isinstance(data.get("subtasks"), list):
+                for st in data["subtasks"]:
+                    if isinstance(st, dict):
+                        sa = norm_ag(st.get("agent"))
+                        if sa in pool and sa not in ags:
+                            ags.append(sa)
+            lead = norm_ag(data.get("leader"))
+            if lead not in pool:
+                lead = self._pick_router_agent(pool, router, has_dev)
+            if strategy in ("single", "pipeline", "dag", "arena"):
+                if level not in ("L1", "L2", "L3", "L4"):
+                    level = {"single": "L1", "pipeline": "L2", "dag": "L3", "arena": "L4"}[strategy]
+                return {"level": level, "strategy": strategy, "reason": reason or "已按目标复杂度完成自动编排", "agents": ags, "leader": lead}
+
+        # Deterministic heuristic fallback if model output had no valid JSON
+        best_single = self._pick_router_agent(pool, router, has_dev)
+        short_goal = len(task["goal"]) < 180 and task["goal"].count("\n") < 2 and not task["verify_cmd"]
+        if len(pool) == 1 or short_goal:
+            return {
+                "level": "L1",
+                "strategy": "single",
+                "reason": "目标聚焦明确，自动指派最匹配的单模型直接完成交付",
+                "agents": [best_single],
+                "leader": best_single,
+            }
+        return {
+            "level": "L3",
+            "strategy": "dag",
+            "reason": "多步骤综合任务，自动启用串并联 DAG 拆解与组长验收模式",
+            "agents": list(pool[: self._max_task_agents()]),
+            "leader": best_single,
+        }
+
+    def _auto_finish(self, task, m, status: str, output: str):
+        auto_meta = self._auto_of(task)
+        pool_all = [a for a in (auto_meta.get("pool") or json.loads(task["agents"] or "[]")) if a in self.adapters]
+        avail_pool = []
+        for a in pool_all:
+            r = self.db.execute("SELECT status FROM agents WHERE name=?", (a,)).fetchone()
+            if r and r["status"] in ("available", "busy"):
+                avail_pool.append(a)
+        if status != "done":
+            tried = list(auto_meta.get("tried") or [m["to_agent"]])
+            Untried = [a for a in avail_pool if a not in tried]
+            if Untried and len(tried) < 2:
+                nxt_router = self._pick_router_agent(Untried, "", bool(task["project_dir"]))
+                tried.append(nxt_router)
+                auto_meta["router"] = nxt_router
+                auto_meta["tried"] = tried
+                self._save_auto(task["id"], auto_meta)
+                self.db.execute("UPDATE tasks SET leader=?,status='queued' WHERE id=?", (nxt_router, task["id"]))
+                fresh = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+                self.db.execute(
+                    "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, task["id"], "hub", nxt_router, self._auto_triage_prompt(fresh, avail_pool), "queued", (m["hop"] or 1) + 1, 0, "triage", -1),
+                )
+                return
+            self.db.execute("UPDATE tasks SET status='failed',finished_at=? WHERE id=?", (now(), task["id"]))
+            return
+
+        active_pool = avail_pool or pool_all or [m["to_agent"]]
+        decision = self._parse_auto_triage(task, output, active_pool, m["to_agent"])
+        strategy = decision["strategy"]
+        level = decision["level"]
+        reason = decision["reason"][:400]
+        agents = list(decision["agents"])
+        chosen_leader = decision["leader"] if decision["leader"] in active_pool else self._pick_router_agent(active_pool, m["to_agent"], bool(task["project_dir"]))
+        max_d, max_t = self._max_discuss_agents(), self._max_task_agents()
+        has_dev = bool(task["project_dir"])
+        tool_pool = [a for a in active_pool if not self._toolless(a)]
+
+        if strategy == "arena":
+            if has_dev and tool_pool:
+                agents = [a for a in agents if a in tool_pool] or list(tool_pool[: min(3, max_d)])
+            if len(agents) < 2:
+                cand_src = tool_pool if (has_dev and len(tool_pool) >= 2) else active_pool
+                for a in cand_src:
+                    if a not in agents:
+                        agents.append(a)
+                    if len(agents) >= 2:
+                        break
+            agents = agents[:max_d]
+            if len(agents) < 2:
+                strategy, level = "single", "L1"
+
+        if strategy == "pipeline":
+            agents = (agents or active_pool[: min(2, len(active_pool))])[:max_t]
+            if has_dev and tool_pool and not any(a in tool_pool for a in agents):
+                agents = [tool_pool[0]] + [a for a in agents if a != tool_pool[0]][: max_t - 1]
+            if len(agents) <= 1:
+                strategy, level = "single", "L1"
+
+        if strategy == "single":
+            level = "L1"
+            pick = agents[0] if agents else self._pick_router_agent(active_pool, m["to_agent"], has_dev)
+            if has_dev and tool_pool and self._toolless(pick) and task["verify_cmd"]:
+                pick = tool_pool[0]
+            agents = [pick]
+            chosen_leader = ""
+        elif strategy == "pipeline":
+            chosen_leader = ""
+        elif strategy == "dag":
+            if has_dev and tool_pool and self._toolless(chosen_leader):
+                chosen_leader = tool_pool[0]
+            if not agents:
+                agents = list(active_pool[:max_t])
+            else:
+                agents = agents[:max_t]
+            if has_dev and tool_pool and not any(a in tool_pool for a in agents):
+                agents = [tool_pool[0]] + agents[: max_t - 1]
+            if chosen_leader not in agents:
+                agents = list(agents) + [chosen_leader]
+
+        auto_meta.update({
+            "routed": True,
+            "level": level,
+            "strategy": strategy,
+            "reason": reason,
+            "selected_agents": list(agents),
+            "leader": chosen_leader,
+        })
+        names = json.loads(task["files"] or "[]")
+        wt_dir, wt_branch, base_sha, git_note = task["worktree_dir"], task["worktree_branch"], task["base_commit"], task["git_note"]
+
+        if strategy == "arena":
+            contenders = list(agents)
+            all_ags = list(contenders) + ([chosen_leader] if chosen_leader and chosen_leader not in contenders else [])
+            slots: dict = {}
+            if has_dev:
+                for c in contenders:
+                    try:
+                        wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"], suffix=c)
+                        slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
+                    except Exception:
+                        slots[c] = {"status": "queued"}
+                git_note = f"竞技场隔离沙盒：已自动为 {', '.join(contenders)} 创建独立 Git Worktree 分支并行比稿"
+            else:
+                slots = {c: {"status": "queued"} for c in contenders}
+            arena_meta = {"contenders": contenders, "judge": chosen_leader, "slots": slots, "winner": "", "recommended": ""}
+            self.db.execute(
+                "UPDATE tasks SET mode='arena',agents=?,leader=?,arena_meta=?,auto_meta=?,git_note=?,status='queued' WHERE id=?",
+                (json.dumps(all_ags), chosen_leader, json.dumps(arena_meta, ensure_ascii=False), json.dumps(auto_meta, ensure_ascii=False), git_note, task["id"]),
+            )
+            fresh = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+            if names and has_dev:
+                for c in contenders:
+                    self._copy_to_project(fresh, names, self._active_dir(fresh, c))
+            for idx_c, c in enumerate(contenders):
+                self.db.execute(
+                    "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, task["id"], m["to_agent"], c, self._arena_work_prompt(fresh, c), "queued", idx_c + 1, idx_c, "arena_work", idx_c),
+                )
+            return
+
+        if has_dev and auto_meta.get("use_worktree") and not wt_dir:
+            try:
+                wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"])
+                wt_dir, wt_branch, base_sha, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
+            except Exception as exc:
+                git_note = f"Worktree 创建跳过，直接在项目目录运行（{str(exc)[:80]}）"
+
+        if strategy in ("single", "pipeline"):
+            self.db.execute(
+                "UPDATE tasks SET mode='pipeline',agents=?,leader='',auto_meta=?,worktree_dir=?,worktree_branch=?,base_commit=?,git_note=?,status='queued' WHERE id=?",
+                (json.dumps(agents), json.dumps(auto_meta, ensure_ascii=False), wt_dir, wt_branch, base_sha, git_note, task["id"]),
+            )
+            fresh = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+            if names and has_dev:
+                self._copy_to_project(fresh, names)
+            pipe_note = (
+                f"\n（智能自评 {level} · 串行流水线：{' → '.join(agents)}，你负责第 1/{len(agents)} 步）"
+                if len(agents) > 1
+                else ""
+            )
+            self.db.execute(
+                "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,round,speaker) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, task["id"], m["to_agent"], agents[0], f"Title: {task['title']}\nGoal: {task['goal']}{pipe_note}", "queued", 1, 0, 0, agents[0]),
+            )
+            return
+
+        # strategy == "dag" -> Leader mode (reuse inline subtasks if already valid!)
+        self.db.execute(
+            "UPDATE tasks SET mode='leader',agents=?,leader=?,auto_meta=?,worktree_dir=?,worktree_branch=?,base_commit=?,git_note=?,status='queued' WHERE id=?",
+            (json.dumps(agents), chosen_leader, json.dumps(auto_meta, ensure_ascii=False), wt_dir, wt_branch, base_sha, git_note, task["id"]),
+        )
+        fresh = self.db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+        if names and has_dev:
+            self._copy_to_project(fresh, names)
+        inline_plan, _err = self._parse_plan(fresh, output)
+        if inline_plan:
+            self._save_plan(fresh["id"], inline_plan, 0)
+            if fresh["confirm_steps"]:
+                self._leader_wait(fresh, m["id"], "plan")
+            else:
+                self._leader_start(fresh, inline_plan, 0)
+        else:
+            self._leader_queue(fresh, chosen_leader, self._plan_prompt(fresh), "plan", frm=m["to_agent"])
+
     # ================================================================ Git inspection, Diff, Rollback, Merge, PR & Line Review
     def task_git(self, task_id: str, agent: str = "") -> dict:
         with self.lock:
@@ -2452,13 +2790,15 @@ class Hub:
         leader = str(data.get("leader") or "").strip()
         if not title or len(title) > 200 or not goal or len(goal) > 20000:
             raise ValueError("请先填写任务标题与目标说明")
-        if mode not in ("pipeline", "relay", "leader", "arena") or not isinstance(agents, list) or not agents or len(set(agents)) != len(agents):
-            raise ValueError("定时任务仅支持任务模式（流水线 / 自由接力 / Leader / 竞技场），且需选择不重复的 AI")
+        if mode not in ("pipeline", "relay", "leader", "arena", "auto") or not isinstance(agents, list) or len(set(agents)) != len(agents):
+            raise ValueError("定时任务仅支持任务模式（智能自组队 / 流水线 / 自由接力 / Leader / 竞技场），且成员不能重复")
+        if mode != "auto" and not agents:
+            raise ValueError("请至少选择一位参与 AI（或改用「智能自组队」模式）")
         if mode == "arena" and len(agents) < 2:
             raise ValueError("竞技场模式请至少选 2 位参赛 AI")
         if mode == "leader" and not leader:
             raise ValueError("Leader 模式请先选择一位负责人")
-        if mode not in ("leader", "arena"):
+        if mode not in ("leader", "arena", "auto"):
             leader = ""
         elif mode == "arena" and not leader:
             leader = agents[0]
@@ -3076,7 +3416,8 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(n))
             path = urlparse(self.path).path
             if path == "/api/tasks":
-                result = {"id": self.hub.create_task(data["title"], data["goal"], data["agents"], data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "")}
+                raw_agents = data.get("agents") if "agents" in data else ([] if data.get("mode") == "auto" else None)
+                result = {"id": self.hub.create_task(data["title"], data["goal"], raw_agents, data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "")}
             elif path.startswith("/api/tasks/") and path.endswith("/git"):
                 result = self.hub.task_git_action(path.split("/")[3], data)
             elif path.endswith("/reply"):
