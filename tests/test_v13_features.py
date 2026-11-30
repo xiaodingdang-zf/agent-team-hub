@@ -760,6 +760,267 @@ class V13FeaturesTests(unittest.TestCase):
         finally:
             hub.close()
 
+    def test_launchpad_continue_upgrades_spec_task_into_worktree_coding_and_merge(self):
+        proj = self.dev_root / "launch_app"
+        proj.mkdir()
+        (proj / "README.md").write_text("# Launch App\n", encoding="utf-8")
+
+        ads = {
+            "minimax": Adapter("minimax", [sys.executable, FAKE], timeout=20),
+            "claude": Adapter("claude", [sys.executable, FAKE], timeout=20),
+            "codex": Adapter("codex", [sys.executable, FAKE], timeout=20),
+        }
+        hub = Hub(self.root / "hub_launch", ads, start_scheduler=False)
+        hub.dev_root = self.dev_root
+        hub.stop_event.set()
+        if hub.thread:
+            hub.thread.join(timeout=2)
+            hub.thread = None
+        hub.stop_event.clear()
+
+        ads["minimax"].run = lambda p, w, **kw: Result(
+            "done",
+            "# 登录模块技术规格书\n\n- 实现 `app.py` 中的 `login()` 返回 `200`",
+            "",
+            0.05,
+        )
+
+        def claude_run(prompt, workdir, **kw):
+            if "现在验收子任务" in prompt:
+                return Result("done", "验收：通过\n门禁与代码核对均通过。", "", 0.05)
+            if "请立即拆分出**落地实装阶段**的子任务计划" in prompt:
+                self.assertIn("docs/上游交付/", prompt)
+                plan_json = json.dumps({
+                    "subtasks": [{
+                        "title": "按上游规格实现 app.py",
+                        "agent": "codex",
+                        "instructions": "读取 docs/上游交付/ 下的规格书，编写 app.py 实现 login() 返回 200",
+                        "acceptance": "app.py 存在且门禁通过",
+                    }]
+                }, ensure_ascii=False)
+                return Result("done", f"开始实装阶段。\n```json\n{plan_json}\n```", "", 0.05)
+            return Result("done", "## 交付物\n- app.py\n## 已验证\n- 单测门禁通过", "", 0.05)
+
+        def codex_run(prompt, workdir, **kw):
+            pdir = kw["project_dir"]
+            # Upstream spec was materialized inside the isolated worktree!
+            up_docs = list((pdir / "docs" / "上游交付").glob("*.md"))
+            self.assertGreaterEqual(len(up_docs), 2)
+            (pdir / "app.py").write_text("def login():\n    return 200\n", encoding="utf-8")
+            return Result("done", "已根据上游交付规格完成 app.py 编写。", "", 0.05)
+
+        ads["claude"].run = claude_run
+        ads["codex"].run = codex_run
+
+        try:
+            # Phase 1: Pure text non-dev task using toolless minimax only
+            tid = hub.create_task("设计登录规格", "输出登录模块规格书", ["minimax"], "pipeline")
+            m0 = hub.db.execute("SELECT id FROM messages WHERE task_id=?", (tid,)).fetchone()[0]
+            hub._execute(m0)
+            self.assertEqual(hub.snapshot(tid)["tasks"][0]["status"], "done")
+
+            # Launch Phase 2 in-place: attach project_dir + Git Worktree + verify_cmd + auto-start
+            res = hub.launch_execution(tid, {
+                "action": "continue",
+                "project_dir": str(proj),
+                "use_worktree": True,
+                "confirm_steps": False,
+                "verify_cmd": f"{sys.executable} -c 'import app; assert app.login() == 200'",
+                "instructions": "请按规格书完成代码落地并通过门禁",
+            })
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["worktree_dir"])
+            self.assertTrue(any("01-步骤1-minimax.md" in d for d in res["docs"]))
+            # Main project_dir remains clean while work happens in worktree
+            self.assertFalse((proj / "app.py").exists())
+
+            t_mid = hub.snapshot(tid)["tasks"][0]
+            self.assertEqual(t_mid["mode"], "leader")
+            self.assertEqual(t_mid["leader"], "claude")
+            self.assertIn("codex", json.loads(t_mid["agents"]))
+
+            for _ in range(8):
+                q = hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1", (tid,)).fetchone()
+                if not q:
+                    break
+                hub._execute(q[0])
+
+            t_done = hub.snapshot(tid)["tasks"][0]
+            self.assertEqual(t_done["status"], "done")
+            # Squash merge from Launchpad lands both upstream docs and new code into main project_dir!
+            m_res = hub.task_git_action(tid, {"action": "merge"})
+            self.assertTrue(m_res["ok"])
+            self.assertEqual(hub.snapshot(tid)["tasks"][0]["merge_status"], "merged")
+            self.assertTrue((proj / "app.py").is_file())
+            self.assertTrue((proj / "docs" / "上游交付").is_dir())
+
+            # Action "new_task": package deliverables into a second target folder & spawn linked task
+            proj2 = self.dev_root / "launch_app_v2"
+            res_new = hub.launch_execution(tid, {
+                "action": "new_task",
+                "project_dir": str(proj2),
+                "task_mode": "leader",
+                "use_worktree": True,
+                "confirm_steps": True,
+                "instructions": "在独立新任务中落地 v2",
+            })
+            self.assertEqual(res_new["action"], "new_task")
+            new_tid = res_new["task_id"]
+            self.assertNotEqual(new_tid, tid)
+            new_t = hub.snapshot(new_tid)["tasks"][0]
+            self.assertTrue(Path(new_t["worktree_dir"], "docs", "上游交付").is_dir())
+        finally:
+            hub.close()
+
+    def test_worktree_hydration_design_mode_site_and_remote_companion(self):
+        proj = self.dev_root / "web_hydrated"
+        (proj / "node_modules" / "demo_pkg").mkdir(parents=True)
+        (proj / "node_modules" / "demo_pkg" / "index.js").write_text("export default 42;\n", encoding="utf-8")
+        (proj / ".venv" / "bin").mkdir(parents=True)
+        (proj / ".venv" / "bin" / "activate").write_text("# venv\n", encoding="utf-8")
+        (proj / "config").mkdir(parents=True)
+        (proj / "config" / "dev.local.json").write_text('{"port": 3000}\n', encoding="utf-8")
+        (proj / ".worktreeinclude").write_text("config/*.local.json\n", encoding="utf-8")
+        (proj / ".env").write_text("APP_MODE=test_only\n", encoding="utf-8")
+        (proj / ".env.example").write_text("APP_MODE=example\n", encoding="utf-8")
+        (proj / "ui").mkdir(parents=True)
+        (proj / "ui" / "style.css").write_text(".btn { color: green; }\n", encoding="utf-8")
+        (proj / "ui" / "index.html").write_text(
+            '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head>'
+            '<body><button class="btn">Submit</button></body></html>',
+            encoding="utf-8",
+        )
+
+        # Ensure initial git commit does NOT include gitignored-style local artifacts
+        (proj / ".gitignore").write_text("node_modules/\n.venv/\n.env\nconfig/*.local.json\n", encoding="utf-8")
+
+        ads = {"codex": Adapter("codex", [sys.executable, FAKE], timeout=20)}
+        hub = Hub(self.root / "hub_evo3", ads, start_scheduler=False)
+        hub.dev_root = self.dev_root
+        hub.stop_event.set()
+        if hub.thread:
+            hub.thread.join(timeout=2)
+            hub.thread = None
+        hub.stop_event.clear()
+
+        ads["codex"].run = lambda p, w, **kw: Result("done", "UI 原型已就绪", "", 0.05)
+
+        class TestHandler(Handler):
+            pass
+
+        TestHandler.hub = hub
+        TestHandler.remote_token = None
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+        port = server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def local_req(path, body=None, raw=False):
+            url = f"http://127.0.0.1:{port}{path}"
+            headers = {"Host": f"127.0.0.1:{port}"}
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            r = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                b = resp.read()
+                return (b, resp.headers.get("Content-Type", "")) if raw else json.loads(b.decode("utf-8"))
+
+        try:
+            # 1. Smart Worktree Hydration + Zero Git Pollution + .env Preview Protection
+            tid = local_req("/api/tasks", {
+                "title": "验证沙盒环境继承与视觉预览",
+                "goal": "检查 node_modules/.venv/.env/.worktreeinclude",
+                "agents": ["codex"],
+                "mode": "pipeline",
+                "project_dir": str(proj),
+                "use_worktree": True,
+            })["id"]
+            t_row = hub.snapshot(tid)["tasks"][0]
+            wt_dir = Path(t_row["worktree_dir"])
+            self.assertTrue((wt_dir / "node_modules").is_symlink())
+            self.assertTrue((wt_dir / ".venv").is_symlink())
+            self.assertTrue((wt_dir / ".env").is_file())
+            self.assertEqual((wt_dir / ".env").stat().st_mode & 0o777, 0o600)
+            self.assertTrue((wt_dir / "config" / "dev.local.json").is_file())
+            self.assertIn("已自动继承环境", t_row["git_note"])
+
+            mid = hub.db.execute("SELECT id FROM messages WHERE task_id=?", (tid,)).fetchone()[0]
+            hub._execute(mid)
+            gi = local_req(f"/api/tasks/{tid}/git")
+            committed_paths = {f["path"] for f in gi["files"]}
+            self.assertNotIn(".env", committed_paths)
+            self.assertNotIn("node_modules", committed_paths)
+
+            flist = {f["path"] for f in local_req(f"/api/tasks/{tid}/files")["files"]}
+            self.assertIn(".env.example", flist)
+            self.assertNotIn(".env", flist)
+            with self.assertRaises(urllib.error.HTTPError) as env_err:
+                local_req(f"/api/tasks/{tid}/file?path=.env")
+            self.assertEqual(env_err.exception.code, 400)
+
+            # 2. Design Mode Multi-File Site Serving + Inspector Script Injection
+            html_bytes, ctype = local_req(f"/api/tasks/{tid}/site/ui/index.html?inspect=1", raw=True)
+            self.assertIn("text/html", ctype)
+            html_str = html_bytes.decode("utf-8")
+            self.assertIn('data-hub-inspector="1"', html_str)
+            self.assertIn("hub-element-picked", html_str)
+
+            css_bytes, css_type = local_req(f"/api/tasks/{tid}/site/ui/style.css", raw=True)
+            self.assertIn("text/css", css_type)
+            self.assertIn(".btn", css_bytes.decode("utf-8"))
+
+            with self.assertRaises(urllib.error.HTTPError) as trav_err:
+                local_req(f"/api/tasks/{tid}/site/../../hub.py", raw=True)
+            self.assertEqual(trav_err.exception.code, 400)
+
+            # 3. Remote Companion Listener + QR SVG + Token Auth + Remote Settings Lockout
+            rem = local_req("/api/remote", {"enabled": True, "port": 0})
+            self.assertTrue(rem["enabled"])
+            self.assertGreater(rem["port"], 0)
+            self.assertTrue(rem["qr_svg"].startswith("<svg"))
+            rport = rem["port"]
+            tok = urllib.parse.parse_qs(urllib.parse.urlparse(rem["selected_url"]).query)["token"][0]
+
+            # Unauthenticated request on remote port is rejected with 403
+            with self.assertRaises(urllib.error.HTTPError) as unauth_err:
+                urllib.request.urlopen(f"http://127.0.0.1:{rport}/api/state", timeout=5)
+            self.assertEqual(unauth_err.exception.code, 403)
+
+            # Authenticated remote request can read state, but CANNOT read /api/remote or alter /api/settings!
+            auth_req = urllib.request.Request(
+                f"http://127.0.0.1:{rport}/api/state",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            with urllib.request.urlopen(auth_req, timeout=5) as resp:
+                st_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(st_data["remote_active"])
+
+            for locked_path, payload in (("/api/remote", None), ("/api/settings", {"owner_name": "hacker"})):
+                req_locked = urllib.request.Request(
+                    f"http://127.0.0.1:{rport}{locked_path}",
+                    data=json.dumps(payload).encode("utf-8") if payload else None,
+                    headers={"Authorization": f"Bearer {tok}", **({"Content-Type": "application/json"} if payload else {})},
+                    method="POST" if payload else "GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as lock_err:
+                    urllib.request.urlopen(req_locked, timeout=5)
+                self.assertEqual(lock_err.exception.code, 403)
+
+            # Rotating token immediately revokes the previous token
+            local_req("/api/remote", {"enabled": True, "port": rport, "rotate_token": True})
+            with self.assertRaises(urllib.error.HTTPError) as rot_err:
+                urllib.request.urlopen(auth_req, timeout=5)
+            self.assertEqual(rot_err.exception.code, 403)
+
+            # Turn off remote companion
+            off = local_req("/api/remote", {"enabled": False, "port": rport})
+            self.assertFalse(off["enabled"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()

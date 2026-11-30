@@ -4,13 +4,17 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import ipaddress
 import os
 import re
+import socket
+import subprocess
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".next", "dist", "build"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".next", "dist", "build", "vendor", ".pnpm-store"}
+ENV_PUBLIC_NAMES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
 TEXT_PREVIEW_EXTS = {
     "md", "txt", "py", "js", "ts", "tsx", "jsx", "html", "htm", "css", "json", "yaml", "yml",
     "toml", "ini", "cfg", "sh", "zsh", "sql", "csv", "tsv", "xml", "svg", "log", "rs", "go", "java", "c", "cpp", "h",
@@ -169,7 +173,7 @@ def list_workspace_files(workspace_dir: str | Path, changed_paths: set[str] | No
         dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and not d.startswith(".hub")]
         rel_dir = Path(dirpath).resolve().relative_to(root)
         for fn in sorted(filenames):
-            if fn == ".DS_Store":
+            if fn == ".DS_Store" or ((fn == ".env" or fn.startswith(".env.")) and fn.lower() not in ENV_PUBLIC_NAMES):
                 continue
             fp = Path(dirpath) / fn
             if fp.is_symlink():
@@ -210,6 +214,8 @@ def resolve_safe_file(workspace_dir: str | Path, rel_path: str) -> Path:
         raise ValueError("文件不存在")
     if any(part in SKIP_DIRS for part in target.relative_to(root).parts):
         raise ValueError("该系统目录不支持预览")
+    if (target.name == ".env" or target.name.startswith(".env.")) and target.name.lower() not in ENV_PUBLIC_NAMES:
+        raise ValueError("敏感环境配置文件不支持在线预览")
     return target
 
 
@@ -231,3 +237,267 @@ def read_workspace_preview(workspace_dir: str | Path, rel_path: str) -> dict:
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))[:200]
         out["rows"] = [r[:30] for r in rows]
     return out
+
+
+# ---------------------------------------------------------------- Visual DOM Inspector (Design Mode)
+DESIGN_INSPECTOR_JS = r"""<script data-hub-inspector="1">
+(function(){
+  if(window.__hubInspectorLoaded)return;window.__hubInspectorLoaded=true;
+  let active=true;
+  const box=document.createElement('div'),tip=document.createElement('div');
+  box.setAttribute('data-hub-ui','1');tip.setAttribute('data-hub-ui','1');
+  box.style.cssText='position:fixed;z-index:2147483646;pointer-events:none;border:2px solid #2F6BF2;background:rgba(47,107,242,.11);border-radius:4px;display:none;transition:all .05s ease-out;box-shadow:0 0 0 1px rgba(255,255,255,.8)';
+  tip.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;padding:3px 8px;border-radius:6px;background:#161B26;color:#fff;font:600 11px/1.3 ui-monospace,SFMono-Regular,monospace;display:none;white-space:nowrap;box-shadow:0 6px 16px rgba(0,0,0,.25)';
+  document.documentElement.append(box,tip);
+  function cssPath(el){
+    const parts=[];let cur=el;
+    while(cur&&cur.nodeType===1&&cur!==document.body&&parts.length<5){
+      let s=cur.tagName.toLowerCase();
+      if(cur.id){s+='#'+cur.id;parts.unshift(s);break}
+      const cls=Array.from(cur.classList||[]).filter(c=>c&&c.length<32).slice(0,2);
+      if(cls.length)s+='.'+cls.join('.');
+      const sibs=cur.parentElement?Array.from(cur.parentElement.children).filter(x=>x.tagName===cur.tagName):[];
+      if(sibs.length>1)s+=':nth-of-type('+(sibs.indexOf(cur)+1)+')';
+      parts.unshift(s);cur=cur.parentElement;
+    }
+    return parts.join(' > ')||el.tagName.toLowerCase();
+  }
+  function isOverlay(el){return !el||el===document.documentElement||el.hasAttribute('data-hub-ui')}
+  window.addEventListener('message',function(e){
+    if(e.data&&e.data.type==='hub-inspect-toggle'){
+      active=!!e.data.active;
+      document.documentElement.style.cursor=active?'crosshair':'';
+      if(!active){box.style.display=tip.style.display='none'}
+    }
+  });
+  document.documentElement.style.cursor='crosshair';
+  document.addEventListener('mousemove',function(e){
+    if(!active)return;
+    const el=document.elementFromPoint(e.clientX,e.clientY);
+    if(isOverlay(el)){box.style.display=tip.style.display='none';return}
+    const r=el.getBoundingClientRect();
+    box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';
+    tip.style.display='block';tip.textContent=cssPath(el)+' ('+Math.round(r.width)+'×'+Math.round(r.height)+')';
+    tip.style.left=Math.max(4,Math.min(window.innerWidth-220,r.left))+'px';
+    tip.style.top=(r.top>28?r.top-24:Math.min(window.innerHeight-24,r.bottom+4))+'px';
+  },true);
+  document.addEventListener('click',function(e){
+    if(!active)return;
+    const el=document.elementFromPoint(e.clientX,e.clientY);
+    if(isOverlay(el))return;
+    e.preventDefault();e.stopPropagation();
+    const r=el.getBoundingClientRect(),cs=getComputedStyle(el);
+    const styles={color:cs.color,backgroundColor:cs.backgroundColor,fontSize:cs.fontSize,fontWeight:cs.fontWeight,padding:cs.padding,margin:cs.margin,borderRadius:cs.borderRadius,display:cs.display};
+    const html=(el.outerHTML||'').replace(/\s+/g,' ').slice(0,420);
+    const text=(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim().slice(0,120);
+    box.style.borderColor='#00B42A';setTimeout(()=>{box.style.borderColor='#2F6BF2'},260);
+    window.parent.postMessage({type:'hub-element-picked',item:{selector:cssPath(el),tag:el.tagName.toLowerCase(),text,html,width:Math.round(r.width),height:Math.round(r.height),styles}},'*');
+  },true);
+})();
+</script>"""
+
+
+def inject_design_inspector(html_text: str) -> str:
+    idx = html_text.lower().rfind("</body>")
+    if idx >= 0:
+        return html_text[:idx] + DESIGN_INSPECTOR_JS + html_text[idx:]
+    return html_text + DESIGN_INSPECTOR_JS
+
+
+# ---------------------------------------------------------------- LAN / Tailscale IP Discovery & Pure-Stdlib QR SVG
+def detect_network_ips() -> dict:
+    """Discover local Tailscale (100.64.0.0/10) and private LAN IPv4 addresses without external network traffic."""
+    tailscale: list[str] = []
+    lan: list[str] = []
+    seen: set[str] = set()
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    bench_tun = ipaddress.ip_network("198.18.0.0/15")
+
+    def _record(ip_str: str):
+        if ip_str in seen:
+            return
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return
+        if not isinstance(addr, ipaddress.IPv4Address) or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr in bench_tun:
+            return
+        seen.add(ip_str)
+        if addr in cgnat:
+            tailscale.append(ip_str)
+        elif addr.is_private:
+            lan.append(ip_str)
+
+    for cmd in (["ifconfig"], ["ip", "-4", "-o", "addr", "show"]):
+        try:
+            out = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2).stdout
+            for m in re.findall(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\b", out):
+                _record(m)
+            if seen:
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    if not lan:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.0.2.1", 80))
+                _record(s.getsockname()[0])
+        except OSError:
+            pass
+    return {"tailscale": tailscale, "lan": lan}
+
+
+# ISO/IEC 18004 QR Code Level-L table for versions 1..6: (size, total_data_cw, ec_cw_per_block, num_blocks, align_centers)
+_QR_L_SPECS = {
+    1: (21, 19, 7, 1, ()),
+    2: (25, 34, 10, 1, (6, 18)),
+    3: (29, 55, 15, 1, (6, 22)),
+    4: (33, 80, 20, 1, (6, 26)),
+    5: (37, 108, 26, 1, (6, 30)),
+    6: (41, 136, 18, 2, (6, 34)),
+}
+
+
+def _gf_tables():
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, log
+
+
+_GF_EXP, _GF_LOG = _gf_tables()
+
+
+def _rs_encode(data: list[int], ec_len: int) -> list[int]:
+    gen = [1]
+    for i in range(ec_len):
+        nxt = [0] * (len(gen) + 1)
+        for j, coeff in enumerate(gen):
+            nxt[j] ^= coeff
+            if coeff:
+                nxt[j + 1] ^= _GF_EXP[_GF_LOG[coeff] + i]
+        gen = nxt
+    rem = [0] * ec_len
+    for b in data:
+        factor = b ^ rem[0]
+        rem = rem[1:] + [0]
+        if factor:
+            lf = _GF_LOG[factor]
+            for j in range(ec_len):
+                if gen[j + 1]:
+                    rem[j] ^= _GF_EXP[lf + _GF_LOG[gen[j + 1]]]
+    return rem
+
+
+def render_qr_svg(text: str, border: int = 4) -> str:
+    """Generate a crisp scannable SVG QR Code (Versions 1..6, Level L, Byte mode) using Python stdlib only."""
+    payload = text.encode("utf-8")
+    ver = next((v for v, s in _QR_L_SPECS.items() if len(payload) + 2 <= s[1]), 0)
+    if not ver:
+        return ""
+    size, total_data, ec_len, n_blocks, aligns = _QR_L_SPECS[ver]
+
+    bits: list[int] = [0, 1, 0, 0] + [(len(payload) >> i) & 1 for i in range(7, -1, -1)]
+    for b in payload:
+        bits.extend((b >> i) & 1 for i in range(7, -1, -1))
+    bits.extend([0] * min(4, total_data * 8 - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    codewords = [sum(bits[i + k] << (7 - k) for k in range(8)) for i in range(0, len(bits), 8)]
+    pad_seq = (0xEC, 0x11)
+    while len(codewords) < total_data:
+        codewords.append(pad_seq[(len(codewords) - len(bits) // 8) % 2])
+
+    blk_len = total_data // n_blocks
+    blocks = [codewords[i * blk_len:(i + 1) * blk_len] for i in range(n_blocks)]
+    ec_blocks = [_rs_encode(b, ec_len) for b in blocks]
+    stream = [blocks[b][i] for i in range(blk_len) for b in range(n_blocks)] + [
+        ec_blocks[b][i] for i in range(ec_len) for b in range(n_blocks)
+    ]
+    all_bits = [(cw >> i) & 1 for cw in stream for i in range(7, -1, -1)]
+
+    mat: list[list[int | None]] = [[None] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def set_f(r: int, c: int, val: int):
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = val
+            is_func[r][c] = True
+
+    for fr, fc in ((0, 0), (0, size - 7), (size - 7, 0)):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                on = 0 <= dr <= 6 and 0 <= dc <= 6 and (dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4))
+                set_f(fr + dr, fc + dc, 1 if on else 0)
+    for i in range(8, size - 8):
+        set_f(6, i, 1 if i % 2 == 0 else 0)
+        set_f(i, 6, 1 if i % 2 == 0 else 0)
+    for ar in aligns:
+        for ac in aligns:
+            if (ar <= 8 and ac <= 8) or (ar <= 8 and ac >= size - 8) or (ar >= size - 8 and ac <= 8):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    set_f(ar + dr, ac + dc, 1 if (max(abs(dr), abs(dc)) in (0, 2)) else 0)
+    for i in range(9):
+        if not is_func[8][i]:
+            set_f(8, i, 0)
+        if not is_func[i][8]:
+            set_f(i, 8, 0)
+    for i in range(8):
+        set_f(8, size - 1 - i, 0)
+        if i < 7:
+            set_f(size - 1 - i, 8, 0)
+    set_f(size - 8, 8, 1)
+
+    bit_idx = 0
+    up = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not is_func[r][c]:
+                    mat[r][c] = all_bits[bit_idx] if bit_idx < len(all_bits) else 0
+                    bit_idx += 1
+        up = not up
+        col -= 2
+
+    # Mask 0: (r + c) % 2 == 0, Format bits for EC Level L (01) + Mask 0 (000) => BCH masked = 0x77C4
+    for r in range(size):
+        for c in range(size):
+            if not is_func[r][c] and (r + c) % 2 == 0:
+                mat[r][c] = (mat[r][c] or 0) ^ 1
+    fmt = 0x77C4
+    f_bits = [(fmt >> i) & 1 for i in range(14, -1, -1)]
+    tl_coords = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8), (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8)]
+    for idx, (r, c) in enumerate(tl_coords):
+        mat[r][c] = f_bits[idx]
+    for idx in range(7):
+        mat[size - 1 - idx][8] = f_bits[idx]
+    for idx in range(8):
+        mat[8][size - 8 + idx] = f_bits[7 + idx]
+
+    dim = size + border * 2
+    rects = "".join(
+        f'<rect x="{c + border}" y="{r + border}" width="1" height="1"/>'
+        for r in range(size)
+        for c in range(size)
+        if mat[r][c]
+    )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" width="188" height="188" shape-rendering="crispEdges">'
+        f'<rect width="{dim}" height="{dim}" fill="#fff"/><g fill="#141824">{rects}</g></svg>'
+    )

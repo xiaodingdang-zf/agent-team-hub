@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import adapters as adapters_mod
 import extras
@@ -304,6 +304,7 @@ class Hub:
         self.root.mkdir(parents=True, exist_ok=True)
         for d in ("runs", "inbox", "inbox/processed", "inbox/rejected", "logs"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
+        self._is_prod = adapters is None
         if adapters is None:   # production: user settings + custom AIs from ~/.config/agent-team-hub
             self.settings = settings_mod.load()
             self.custom = {a["name"]: a for a in self.settings["custom_agents"]}
@@ -327,6 +328,9 @@ class Hub:
         self._event_seq = 0
         self._event_buf: collections.deque[tuple[int, str, dict]] = collections.deque(maxlen=256)
         self._notified_states: dict[str, str] = {}
+        self._remote_server: ThreadingHTTPServer | None = None
+        self._remote_port_bound: int = 0
+        self._remote_token_mem: str = ""
         self.db = sqlite3.connect(self.root / "hub.sqlite3", check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -386,6 +390,11 @@ class Hub:
             gem_ad = self.adapters.get("gemini")
             if gem_ad and gem_ad.command and Path(gem_ad.command[0]).name.lower() == "agy" and Path(gem_ad.command[0]).is_file():
                 threading.Thread(target=self._warm_cli_models, daemon=True).start()
+            if self._is_prod and self.settings.get("remote_enabled"):
+                try:
+                    self._sync_remote_server(True, int(self.settings.get("remote_port") or 8788))
+                except Exception:
+                    logging.exception("Failed to auto-start remote companion listener")
 
     def _warm_cli_models(self):
         try:
@@ -1942,10 +1951,22 @@ class Hub:
         first = next((line for line in (output or "").splitlines() if line.strip()), "")
         if kind == "chat":
             offset = len(plan)
-            parsed, _ = self._parse_plan(task, output, base_offset=offset) if PLAN_BLOCK.search(output or "") else (None, "")
+            is_launch = (m["speaker"] or "") in ("launch", "launch_auto")
+            parsed, err = self._parse_plan(task, output, base_offset=offset) if (is_launch or PLAN_BLOCK.search(output or "")) else (None, "")
             if parsed:
                 self._save_plan(task["id"], plan + parsed, offset)
-                self._leader_wait(task, m["id"], "plan")
+                if (m["speaker"] or "") == "launch_auto":
+                    self._leader_start(task, plan + parsed, offset)
+                else:
+                    self._leader_wait(task, m["id"], "plan")
+            elif is_launch:
+                tries = self.db.execute("SELECT count(*) FROM messages WHERE task_id=? AND kind='chat' AND speaker IN ('launch','launch_auto')", (task["id"],)).fetchone()[0]
+                if tries < 3:
+                    mid = self._leader_queue(task, task["leader"], (m["prompt"] or "") + f"\n\n【需要修改】上一版未能解析出子任务 JSON 计划（{err}）。请先用一句话说明思路，然后输出 ```json {{\"subtasks\":[...]}} ``` 代码块。", "chat", offset, frm="多多哥")
+                    if mid:
+                        self.db.execute("UPDATE messages SET speaker=? WHERE id=?", (m["speaker"], mid))
+                else:
+                    self.db.execute("UPDATE tasks SET status='failed',finished_at=? WHERE id=?", (now(), task["id"]))
             else:
                 self.db.execute("UPDATE tasks SET status=?,finished_at=? WHERE id=?", (m["speaker"] if m["speaker"] in ("done", "failed", "hop_limit") else "done", now(), task["id"]))
             return
@@ -2064,7 +2085,305 @@ class Hub:
                 "- 如果他是在提问、讨论、要你解释或出主意：直接用大白话回答；需要他做决定的，给 2–3 个下一步选项并标【推荐】。这种情况不要输出 json。\n"
                 "- 如果他明确要你们继续干活（新需求、下一阶段、修改某个交付物）：先用一两句话说明安排，然后输出一个 ```json 代码块，"
                 '格式：{"subtasks":[{"title":"","agent":"","instructions":"","acceptance":""}]}，只列新增的子任务（会接在原计划后面，执行前先给他过目）。'
-                f"最多 {LEADER_MAX_SUBTASKS} 个，按能力分配，合格标准要能检查。")
+                "最多 " + f"{LEADER_MAX_SUBTASKS} 个，按能力分配，合格标准要能检查。")
+
+    def _collect_task_deliverables(self, task) -> list[tuple[str, str]]:
+        """Collect all accepted/latest deliverables of a task as (filename, markdown_body) pairs."""
+        files: list[tuple[str, str]] = []
+        notes = self._notes_text(task)
+        goal_doc = f"# {task['title']}\n\n## 任务目标\n\n{(task['goal'] or '').strip()}\n"
+        if notes:
+            goal_doc += f"\n## 补充说明与过程记录\n\n{notes.strip()}\n"
+        files.append(("00-任务目标与补充要求.md", goal_doc))
+
+        plan = self._plan_of(task)
+        if plan:
+            for idx, s in enumerate(plan):
+                w = self._last_work(task["id"], idx)
+                if w and (w["output"] or "").strip():
+                    slug = re.sub(r"[\\/:*?\"<>|\s]+", "_", str(s.get("title") or "子任务")).strip("._")[:50] or f"subtask_{idx + 1}"
+                    body = f"# 子任务 {idx + 1}：{s.get('title', '')}（执行：{s.get('agent', '')}）\n\n{w['output'].strip()}\n"
+                    files.append((f"{idx + 1:02d}-{slug}.md", body))
+        elif task["mode"] == "arena":
+            try:
+                meta = json.loads(task["arena_meta"] or "{}")
+            except ValueError:
+                meta = {}
+            winner = meta.get("winner") or meta.get("recommended") or ""
+            aws = self.db.execute("SELECT * FROM messages WHERE task_id=? AND kind='arena_work' AND status='done' ORDER BY rowid", (task["id"],)).fetchall()
+            picked = [m for m in aws if m["to_agent"] == winner] if winner else list(aws)
+            for idx, m in enumerate(picked or aws):
+                if (m["output"] or "").strip():
+                    tag = "采纳方案" if m["to_agent"] == winner else "参赛方案"
+                    files.append((f"{idx + 1:02d}-{tag}-{m['to_agent']}.md", f"# {tag}（{m['to_agent']}）\n\n{m['output'].strip()}\n"))
+            jdg = self.db.execute("SELECT * FROM messages WHERE task_id=? AND kind='arena_judge' AND status='done' ORDER BY rowid DESC LIMIT 1", (task["id"],)).fetchone()
+            if jdg and (jdg["output"] or "").strip():
+                files.append(("90-裁判评审结论.md", f"# 裁判评审结论（{jdg['to_agent']}）\n\n{jdg['output'].strip()}\n"))
+        else:
+            steps = self.db.execute(
+                "SELECT * FROM messages WHERE task_id=? AND status='done' AND from_agent!='多多哥' AND kind NOT IN ('triage','report','note') ORDER BY rowid",
+                (task["id"],),
+            ).fetchall()
+            for idx, m in enumerate(steps):
+                if (m["output"] or "").strip():
+                    ag = m["to_agent"] or m["from_agent"]
+                    files.append((f"{idx + 1:02d}-步骤{idx + 1}-{ag}.md", f"# 第 {idx + 1} 步交付（{ag}）\n\n{m['output'].strip()}\n"))
+
+        rep = self.db.execute("SELECT * FROM messages WHERE task_id=? AND kind='report' AND status='done' ORDER BY rowid DESC LIMIT 1", (task["id"],)).fetchone()
+        if rep and (rep["output"] or "").strip():
+            files.append(("99-最终验收报告.md", f"# 最终验收报告（{rep['to_agent']}）\n\n{rep['output'].strip()}\n"))
+        return files
+
+    def _materialize_deliverables(self, task, target_dir: str) -> list[str]:
+        items = self._collect_task_deliverables(task)
+        out_dir = Path(target_dir) / "docs" / "上游交付"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rels: list[str] = []
+        for fname, body in items:
+            clean = safe_filename(fname, "deliverable.md")
+            if not clean.endswith(".md"):
+                clean += ".md"
+            (out_dir / clean).write_text(body, encoding="utf-8")
+            rels.append(f"docs/上游交付/{clean}")
+        return rels
+
+    def _launch_plan_prompt(self, task, instructions: str, rel_docs: list[str], digest: str = "") -> str:
+        team = self._team(task)
+        caps = "\n".join(f"- {self._caps(a, task)}" for a in team)
+        scap = self._subtask_cap()
+        active = self._active_dir(task)
+        ws_brief = self._workspace_brief(active) if active else ""
+        doc_hint = (
+            "上游阶段的完整交付文档已由平台自动归档写入当前工作区：\n"
+            + "\n".join(f"- `{p}`" for p in rel_docs)
+            + "\n请在拆分子任务时明确要求执行者先阅读 `docs/上游交付/` 下的对应规格文档，再按规格落地编写代码与测试。\n\n"
+            if rel_docs
+            else ""
+        )
+        return (
+            "你是这个任务的 Leader（负责人）。本任务的前序交付阶段已经全部完成，现在多多哥在「交付落地台」点击了【启动工程实装阶段】！\n\n"
+            f"【多多哥本次实装指令】\n{instructions}\n\n"
+            f"{self._leader_ctx(task)}\n\n"
+            + (f"当前工作区目录快照：\n{ws_brief}\n\n" if ws_brief else "")
+            + doc_hint
+            + (f"上游交付核心内容摘要：\n{digest}\n\n" if digest else "")
+            + f"当前可用团队成员与能力（只能用这些编号分配）：\n{caps}\n\n"
+            "请立即拆分出**落地实装阶段**的子任务计划：\n"
+            f"1. 拆成 1–{scap} 个实装子任务（如核心模块实现、前后端联调、自动化测试验证等）；读写文件与跑命令的工作必须分配给有读写工具的成员，绝不要分给无工具纯文本成员。\n"
+            "2. 每个子任务写清 `instructions`（具体要创建/修改哪些文件、依据哪份上游交付文档）和可客观检验的 `acceptance`（如文件存在、接口可调通、单测命令通过）。\n"
+            "3. 互不冲突的独立模块可填 `depends_on: []` 并行开发；有前后依赖的填对应序号（注意序号是接在总计划后的全局序号，或留空默认串行）。\n"
+            '4. 先用一两句话说明实装总体安排，然后只输出一个 ```json 代码块，格式：{"subtasks":[{"title":"","agent":"","instructions":"","acceptance":"","depends_on":[]}]}。'
+        )
+
+    def launch_execution(self, task_id: str, data: dict) -> dict:
+        """Transition completed deliverables into real execution/coding (in-place Phase 2 or a new linked dev task)."""
+        action = str(data.get("action") or "continue").strip()
+        if action not in ("continue", "new_task"):
+            raise ValueError("action 必须是 continue 或 new_task")
+        instructions = str(data.get("instructions") or "").strip()[:15000]
+        if not instructions:
+            instructions = "请严格依据上游阶段已通过的全部方案与交付物，在工程目录中完成实际代码落地、配置与自测验证。"
+        confirm_steps = bool(data.get("confirm_steps", True))
+        use_worktree = bool(data.get("use_worktree", True))
+        verify_cmd = str(data.get("verify_cmd") or "").strip()
+        if len(verify_cmd) > 500 or "\x00" in verify_cmd:
+            raise ValueError("验收命令格式无效（上限 500 字符）")
+
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task or task["mode"] == "discuss":
+                raise ValueError("任务不存在或不支持交付落地")
+            if task["status"] == "cancelled":
+                raise ValueError("任务已取消")
+            if task["status"] not in ("done", "hop_limit", "failed"):
+                raise ValueError("请先等当前阶段执行完毕，再从交付落地台启动实装")
+            raw_dir = str(data.get("project_dir")).strip() if ("project_dir" in data and data.get("project_dir") is not None) else task["project_dir"]
+            project_dir = validate_project_dir(raw_dir, self.dev_root, (ROOT, self.root), create=False) if raw_dir else ""
+            if verify_cmd and not project_dir:
+                raise ValueError("只有填写了落地项目目录（开发模式）才能配置自动验收门禁命令")
+            if not verify_cmd and project_dir and task["verify_cmd"] and "verify_cmd" not in data:
+                verify_cmd = task["verify_cmd"]
+
+            deliverables = self._collect_task_deliverables(task)
+            digest_parts: list[str] = []
+            used_chars = 0
+            for fname, body in deliverables[1:] or deliverables:
+                snippet = f"### {fname}\n{self._clip(body, 2200)}"
+                if used_chars + len(snippet) > 8500:
+                    digest_parts.append(f"（其余交付文档如 {fname} 已完整保存在 docs/上游交付/ 目录中）")
+                    break
+                digest_parts.append(snippet)
+                used_chars += len(snippet)
+            digest = "\n\n".join(digest_parts)
+
+            max_t = self._max_task_agents()
+            avail = [
+                r["name"]
+                for r in self.db.execute("SELECT name, status FROM agents ORDER BY name")
+                if r["name"] in self.adapters and r["status"] in ("available", "busy")
+            ]
+            if not avail:
+                raise ValueError("当前没有可用的 AI 成员")
+            req_agents = data.get("agents")
+            if isinstance(req_agents, list) and req_agents:
+                agents = [a for a in req_agents if a in avail][:max_t]
+            else:
+                agents = [a for a in json.loads(task["agents"] or "[]") if a in avail]
+                if project_dir:
+                    coders = [a for a in ("claude", "codex", "gemini") if a in avail and not self._toolless(a)] + [
+                        a for a in avail if not self._toolless(a) and a not in ("claude", "codex", "gemini")
+                    ]
+                    if coders and not any(not self._toolless(a) for a in agents):
+                        for c in coders:
+                            if c not in agents and len(agents) < max_t:
+                                agents.append(c)
+                if not agents:
+                    agents = avail[:max_t]
+
+            cur_leader = task["leader"] or ""
+            if cur_leader in agents and (not project_dir or not self._toolless(cur_leader)):
+                leader = cur_leader
+            else:
+                leader = self._pick_router_agent(agents, "", bool(project_dir))
+            if leader not in agents:
+                agents = [leader] + [a for a in agents if a != leader][: max_t - 1]
+            try:
+                base_overrides = json.loads(task["model_overrides"] or "{}")
+            except ValueError:
+                base_overrides = {}
+            if isinstance(data.get("model_overrides"), dict):
+                base_overrides.update(data["model_overrides"])
+            clean_models = settings_mod.validate_model_map(base_overrides)
+
+        if action == "new_task":
+            rel_docs: list[str] = []
+            if project_dir:
+                Path(project_dir).mkdir(parents=True, exist_ok=True)
+                rel_docs = self._materialize_deliverables(task, project_dir)
+            new_title = str(data.get("title") or f"【落地实装】{task['title']}")[:200]
+            doc_block = (
+                "## 上游已归档交付文档（位于项目目录 `docs/上游交付/`，编码前请先阅读）\n"
+                + "\n".join(f"- `{p}`" for p in rel_docs)
+                + "\n\n"
+                if rel_docs
+                else ""
+            )
+            new_goal = (
+                f"本任务由已完成的上游任务「{task['title']}」（ID: {task_id}）一键发起工程落地实装。\n\n"
+                f"## 本阶段实装目标与要求\n{instructions}\n\n"
+                + doc_block
+                + f"## 上游交付核心摘要\n{self._clip(digest, 11000)}"
+            )[:19000]
+            task_mode = str(data.get("task_mode") or "auto").strip()
+            if task_mode not in ("auto", "leader"):
+                task_mode = "auto"
+            new_tid = self.create_task(
+                title=new_title,
+                goal=new_goal,
+                agents=[] if task_mode == "auto" and not req_agents else agents,
+                mode=task_mode,
+                initiator=self.settings.get("owner_name") or "多多哥",
+                confirm_steps=confirm_steps,
+                project_dir=project_dir,
+                leader=leader if task_mode == "leader" else "",
+                use_worktree=bool(project_dir and use_worktree),
+                verify_cmd=verify_cmd if project_dir else "",
+                model_overrides=clean_models,
+            )
+            with self.lock:
+                self.db.execute(
+                    "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, task_id, "多多哥", "", "", "done", 0, 0, "note", -1, f"📦 已将本单交付物归档并新建独立实装任务：「{new_title}」（ID: {new_tid}）", now()),
+                )
+            self._emit_event("refresh", {"task_id": task_id})
+            return {"ok": True, "action": "new_task", "task_id": new_tid, "docs": rel_docs}
+
+        # action == "continue": upgrade & continue Phase 2 implementation inside this task
+        rel_docs = []
+        worktree_dir = worktree_branch = base_commit = git_note = merge_status = ""
+        reuse_wt = bool(
+            project_dir
+            and project_dir == task["project_dir"]
+            and task["worktree_dir"]
+            and Path(task["worktree_dir"]).exists()
+            and task["merge_status"] != "merged"
+            and use_worktree
+        )
+        if reuse_wt:
+            worktree_dir = task["worktree_dir"]
+            worktree_branch = task["worktree_branch"]
+            base_commit = task["base_commit"]
+            git_note = task["git_note"]
+            merge_status = task["merge_status"]
+        elif project_dir:
+            Path(project_dir).mkdir(parents=True, exist_ok=True)
+            git_note = ensure_project_repo(project_dir)
+            git_snapshot(project_dir, f"[hub] 实装阶段开始前：{task['title'][:50]}")
+            info = git_ops.repo_info(project_dir)
+            base_commit = info.get("head") or ""
+            if use_worktree:
+                wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=f"exec{int(time.time()) % 10000}")
+                worktree_dir, worktree_branch, base_commit, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
+
+        active_dir = worktree_dir or project_dir
+        if active_dir:
+            rel_docs = self._materialize_deliverables(task, active_dir)
+            git_snapshot(active_dir, "[hub] 归档上游阶段交付物")
+
+        with self.lock:
+            fresh = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not fresh or fresh["status"] == "cancelled":
+                raise ValueError("任务已取消")
+            self._remember_models(clean_models)
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                note_entry = f"🚀 启动工程实装阶段：{instructions}"
+                if rel_docs:
+                    note_entry += "\n上游交付物已归档至工作区：" + "、".join(rel_docs)
+                elif digest:
+                    note_entry += "\n上游阶段核心交付摘要：\n" + self._clip(digest, 3500)
+                notes = json.loads(fresh["notes"] or "[]") + [note_entry]
+                self.db.execute(
+                    "UPDATE tasks SET mode='leader',agents=?,leader=?,confirm_steps=?,project_dir=?,worktree_dir=?,worktree_branch=?,base_commit=?,git_note=?,verify_cmd=?,merge_status=?,model_overrides=?,notes=?,pending_mid=NULL,pending_kind=NULL WHERE id=?",
+                    (
+                        json.dumps(agents),
+                        leader,
+                        1 if confirm_steps else 0,
+                        project_dir,
+                        worktree_dir,
+                        worktree_branch,
+                        base_commit,
+                        git_note,
+                        verify_cmd if project_dir else "",
+                        merge_status,
+                        json.dumps(clean_models, ensure_ascii=False),
+                        json.dumps(notes, ensure_ascii=False),
+                        task_id,
+                    ),
+                )
+                banner = f"🚀 启动工程实装阶段\n要求：{instructions}" + (
+                    f"\n📁 工作区：{project_dir}" + ("（Git Worktree 隔离沙盒）" if worktree_dir else "") + f"\n📄 已自动归档 {len(rel_docs)} 份上游交付文档至 `docs/上游交付/`"
+                    if project_dir
+                    else ""
+                )
+                self.db.execute(
+                    "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, task_id, "多多哥", "", "", "done", 0, 0, "note", -1, banner, now()),
+                )
+                updated = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                offset = len(self._plan_of(updated))
+                mid = self._leader_queue(updated, leader, self._launch_plan_prompt(updated, instructions, rel_docs, digest), "chat", offset, frm="多多哥")
+                if mid:
+                    self.db.execute("UPDATE messages SET speaker=? WHERE id=?", ("launch" if confirm_steps else "launch_auto", mid))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            if active_dir and updated["files"]:
+                self._copy_to_project(updated, json.loads(updated["files"] or "[]"), active_dir)
+            self._export_thread(task_id)
+        self._emit_event("refresh", {"task_id": task_id})
+        return {"ok": True, "action": "continue", "task_id": task_id, "docs": rel_docs, "worktree_dir": worktree_dir}
 
     def _leader_failed(self, task, m, status):
         """A step failed for good (after automatic retries): pause and let 多多哥 retry or reassign, instead of killing the task."""
@@ -2103,7 +2422,9 @@ class Hub:
             elif (m["kind"] or "") == "chat":   # rework a follow-up plan: drop the proposed tail, ask again
                 self._save_plan(task["id"], plan[:start])
                 task = note(f"对下一阶段计划的意见：{content}")
-                self._leader_queue(task, task["leader"], self._chat_prompt(task, f"（对你刚才拆的下一阶段计划的意见）{content}"), "chat", start, frm="多多哥")
+                mid = self._leader_queue(task, task["leader"], self._chat_prompt(task, f"（对你刚才拆的下一阶段计划的意见）{content}"), "chat", start, frm="多多哥")
+                if mid and (m["speaker"] or "").startswith("launch"):
+                    self.db.execute("UPDATE messages SET speaker='launch' WHERE id=?", (mid,))
             else:
                 task = note(f"对拆分计划的意见：{content}")
                 self._leader_queue(task, task["leader"], self._plan_prompt(task, f"多多哥看了上一版计划，意见：{content}\n上一版计划：\n{self._plan_lines(plan)}"), "plan", frm="多多哥")
@@ -3043,6 +3364,95 @@ class Hub:
             raise ValueError("该任务未关联项目目录")
         return extras.resolve_safe_file(wdir, rel_path)
 
+    def _current_remote_token(self, rotate: bool = False) -> str:
+        if self._is_prod:
+            return settings_mod.ensure_remote_token(rotate=rotate)
+        if rotate or not self._remote_token_mem:
+            self._remote_token_mem = secrets.token_urlsafe(24)
+        return self._remote_token_mem
+
+    def _sync_remote_server(self, enabled: bool, port: int, rotate: bool = False) -> int:
+        with self.lock:
+            if not enabled:
+                if self._remote_server is not None:
+                    srv = self._remote_server
+                    self._remote_server = None
+                    self._remote_port_bound = 0
+                    threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
+                return 0
+            tok = self._current_remote_token(rotate=rotate)
+            if self._remote_server is not None and (port == 0 or self._remote_port_bound == port):
+                self._remote_server.RequestHandlerClass.remote_token = tok
+                return self._remote_port_bound
+            if self._remote_server is not None:
+                old = self._remote_server
+                self._remote_server = None
+                self._remote_port_bound = 0
+                old.shutdown()
+                old.server_close()
+            remote_cls = type("RemoteHandler", (Handler,), {"hub": self, "remote_token": tok, "_remote_listener": True})
+            try:
+                srv = ThreadingHTTPServer(("0.0.0.0", port), remote_cls)
+            except OSError as exc:
+                raise ValueError(f"远程端口 {port} 已被占用或无法监听：{exc.strerror or exc}") from exc
+            actual_port = srv.server_port
+            self._remote_server = srv
+            self._remote_port_bound = actual_port
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, name="remote-companion", daemon=True).start()
+            return actual_port
+
+    def remote_status(self, preferred_url: str = "") -> dict:
+        enabled = self._remote_server is not None
+        port = self._remote_port_bound or int(self.settings.get("remote_port") or 8788)
+        ips = extras.detect_network_ips()
+        urls: list[dict] = []
+        if enabled:
+            tok = self._current_remote_token(rotate=False)
+            for ip in ips["tailscale"]:
+                urls.append({"kind": "tailscale", "label": f"Tailscale 异地直连 ({ip})", "url": f"http://{ip}:{port}/?token={tok}"})
+            for ip in ips["lan"]:
+                urls.append({"kind": "lan", "label": f"局域网 Wi-Fi ({ip})", "url": f"http://{ip}:{port}/?token={tok}"})
+            if not urls:
+                urls.append({"kind": "local", "label": f"本机测试 (127.0.0.1)", "url": f"http://127.0.0.1:{port}/?token={tok}"})
+            chosen = next((u["url"] for u in urls if u["url"] == preferred_url), urls[0]["url"])
+            qr_svg = extras.render_qr_svg(chosen)
+            hint = tok[:4] + "…" + tok[-4:]
+        else:
+            chosen = ""
+            qr_svg = ""
+            hint = ""
+        return {
+            "enabled": enabled,
+            "port": port,
+            "tailscale_ips": ips["tailscale"],
+            "lan_ips": ips["lan"],
+            "urls": urls,
+            "selected_url": chosen,
+            "qr_svg": qr_svg,
+            "token_hint": hint,
+        }
+
+    def configure_remote(self, data: dict) -> dict:
+        enabled = bool(data.get("enabled"))
+        rotate = bool(data.get("rotate_token"))
+        raw_port = data.get("port", self.settings.get("remote_port") or 8788)
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            raise ValueError("远程端口必须是整数") from None
+        if port != 0 and not (1024 <= port <= 65535) or port == 8787:
+            raise ValueError("远程伴侣端口需在 1024–65535 之间，且不能与主控端口 8787 相同")
+        actual_port = self._sync_remote_server(enabled, port, rotate=rotate)
+        self.settings["remote_enabled"] = enabled
+        if actual_port:
+            self.settings["remote_port"] = actual_port
+        elif port:
+            self.settings["remote_port"] = port
+        if self._is_prod:
+            settings_mod.save(self.settings)
+        self._emit_event("refresh", {})
+        return self.remote_status(str(data.get("selected_url") or ""))
+
     def import_github(self, data: dict) -> dict:
         ref = str(data.get("ref") or "").strip()
         pdir = str(data.get("project_dir") or "").strip()
@@ -3316,10 +3726,20 @@ class Hub:
             return {"agents": agents, "tasks": tasks, "messages": messages, "heartbeat": heartbeat, "queue": queue, "file_labels": file_labels,
                     "live": live, "schedules": self.list_schedules(), "personas": dict(self.settings.get("personas") or {}),
                     "limits": {"max_discuss_agents": self._max_discuss_agents(), "max_task_agents": self._max_task_agents(), "max_rework": self._max_rework()},
+                    "remote_active": self._remote_server is not None,
                     "owner_name": self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]}
 
     def close(self):
         self.stop_event.set()
+        if self._remote_server is not None:
+            srv = self._remote_server
+            self._remote_server = None
+            self._remote_port_bound = 0
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
         with self._event_cond:
             self._event_cond.notify_all()
         if self.thread: self.thread.join(timeout=3)
@@ -3335,6 +3755,7 @@ class Hub:
 class Handler(BaseHTTPRequestHandler):
     hub: Hub
     remote_token: str | None = None
+    _remote_listener: bool = False
 
     def _send(self, code, data, content_type="application/json", extra_headers: dict | None = None):
         body = json.dumps(data, ensure_ascii=False).encode() if content_type == "application/json" else data
@@ -3349,6 +3770,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _is_local(self) -> bool:
+        if self._remote_listener:
+            return False
         host = self.headers.get("Host", "")
         port = self.server.server_port
         return self.client_address[0] in ("127.0.0.1", "::1") and host in (f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost")
@@ -3457,6 +3880,10 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError: return self._send(404, {"error": "Attachment not found"})
         if parsed.path == "/api/settings":
             return self._send(200, self.hub.settings_view())
+        if parsed.path == "/api/remote":
+            if not self._is_local():
+                return self._send(403, {"error": "远程配对二维码与令牌仅限本机 127.0.0.1 查看"})
+            return self._send(200, self.hub.remote_status(parse_qs(parsed.query).get("url", [""])[0]))
         if parsed.path == "/api/dirs":
             try: return self._send(200, self.hub.list_dirs(parse_qs(parsed.query).get("path", [""])[0]))
             except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
@@ -3467,6 +3894,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"schedules": self.hub.list_schedules()})
         if parsed.path == "/api/search":
             return self._send(200, self.hub.search_tasks(parse_qs(parsed.query).get("q", [""])[0]))
+        if parsed.path.startswith("/api/tasks/") and "/site/" in parsed.path:
+            prefix, rel_raw = parsed.path.split("/site/", 1)
+            tid = prefix.split("/")[3]
+            qs = parse_qs(parsed.query)
+            ag = qs.get("agent", [""])[0]
+            inspect = qs.get("inspect", [""])[0] == "1"
+            try:
+                fp = self.hub.task_file_raw(tid, unquote(rel_raw), ag)
+                ext = fp.suffix.lower().lstrip(".")
+                site_mimes = {
+                    "html": "text/html", "htm": "text/html", "css": "text/css",
+                    "js": "application/javascript", "mjs": "application/javascript",
+                    "json": "application/json", "svg": "image/svg+xml",
+                }
+                mime = site_mimes.get(ext) or IMAGE_TYPES.get("jpeg" if ext == "jpg" else ext) or FILE_TYPES.get(ext, "application/octet-stream")
+                headers = {"Content-Security-Policy": "frame-ancestors 'self'"}
+                if ext in ("html", "htm"):
+                    text = fp.read_text(encoding="utf-8", errors="replace")
+                    if inspect:
+                        text = extras.inject_design_inspector(text)
+                    return self._send(200, text.encode("utf-8"), "text/html", extra_headers=headers)
+                return self._send(200, fp.read_bytes(), mime, extra_headers=headers)
+            except ValueError as exc:
+                return self._send(400, {"error": str(exc)[:200]})
         if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/files"):
             tid = parsed.path.split("/")[3]
             ag = parse_qs(parsed.query).get("agent", [""])[0]
@@ -3541,6 +3992,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"id": self.hub.create_task(data["title"], data["goal"], raw_agents, data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "", data.get("model_overrides"))}
             elif path.startswith("/api/tasks/") and path.endswith("/git"):
                 result = self.hub.task_git_action(path.split("/")[3], data)
+            elif path.startswith("/api/tasks/") and path.endswith("/launch"):
+                result = self.hub.launch_execution(path.split("/")[3], data)
             elif path.endswith("/reply"):
                 result = {"id": self.hub.discuss_reply(path.split("/")[3], data["content"], data.get("attachments"), data.get("target_agent") or "")}
             elif path.startswith("/api/messages/") and path.endswith("/pin"):
@@ -3571,17 +4024,31 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"id": self.hub.continue_discussion(path.split("/")[3])}
             elif path == "/api/github/import":
                 result = self.hub.import_github(data)
+            elif path == "/api/remote":
+                if not self._is_local():
+                    return self._send(403, {"error": "远程伴侣开关与令牌仅限本机 127.0.0.1 配置"})
+                result = self.hub.configure_remote(data)
             elif path == "/api/settings":
+                if not self._is_local():
+                    return self._send(403, {"error": "系统安全设置仅限本机 127.0.0.1 修改"})
                 result = self.hub.update_settings(data)
             elif path == "/api/settings/webhook/test":
+                if not self._is_local():
+                    return self._send(403, {"error": "仅限本机操作"})
                 result = self.hub.test_webhook(data)
             elif path == "/api/agents/custom":
+                if not self._is_local():
+                    return self._send(403, {"error": "自定义 AI 与密钥仅限本机 127.0.0.1 修改"})
                 result = self.hub.save_custom_agent(data)
             elif path == "/api/agents/models":
+                if not self._is_local():
+                    return self._send(403, {"error": "模型拉取探测仅限本机 127.0.0.1 操作"})
                 result = self.hub.list_models(data)
             elif path.startswith("/api/agents/") and path.endswith("/discover_models"):
                 result = self.hub.discover_agent_models(path.split("/")[3])
             elif path.startswith("/api/agents/custom/") and path.endswith("/delete"):
+                if not self._is_local():
+                    return self._send(403, {"error": "自定义 AI 与密钥仅限本机 127.0.0.1 修改"})
                 result = self.hub.delete_custom_agent(path.split("/")[4])
             elif path.endswith("/say"):
                 result = self.hub.say(path.split("/")[3], data.get("content", ""), data.get("attachments"))

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shlex
 import urllib.error
 import urllib.request
@@ -33,6 +34,8 @@ DEFAULTS = {
     "max_discuss_agents": 6,
     "max_task_agents": 8,
     "max_rework": 4,
+    "remote_enabled": False,
+    "remote_port": 8788,
 }
 
 
@@ -51,6 +54,26 @@ def key_file(name: str) -> Path:
 
 def webhook_file() -> Path:
     return config_dir() / "webhook.env"
+
+
+def remote_token_file() -> Path:
+    return config_dir() / "remote.token"
+
+
+def ensure_remote_token(rotate: bool = False) -> str:
+    p = remote_token_file()
+    if not rotate:
+        try:
+            st = p.stat()
+            if p.is_file() and (st.st_mode & 0o777) == 0o600:
+                tok = p.read_text(encoding="utf-8").strip()
+                if len(tok) >= 20 and all(not c.isspace() for c in tok):
+                    return tok
+        except OSError:
+            pass
+    tok = secrets.token_urlsafe(24)
+    _write_private(p, tok + "\n")
+    return tok
 
 
 def load() -> dict:
@@ -94,6 +117,12 @@ def load() -> dict:
         data["max_rework"] = max(1, min(10, int(data.get("max_rework") or 4)))
     except (TypeError, ValueError):
         data["max_rework"] = 4
+    data["remote_enabled"] = bool(data.get("remote_enabled"))
+    try:
+        rp = int(data.get("remote_port") or 8788)
+        data["remote_port"] = rp if 1024 <= rp <= 65535 else 8788
+    except (TypeError, ValueError):
+        data["remote_port"] = 8788
     return data
 
 
@@ -302,4 +331,6 @@ def public_view(data: dict) -> dict:
             "max_discuss_agents": int(data.get("max_discuss_agents") or 6),
             "max_task_agents": int(data.get("max_task_agents") or 8),
             "max_rework": int(data.get("max_rework") or 4),
+            "remote_enabled": bool(data.get("remote_enabled")),
+            "remote_port": int(data.get("remote_port") or 8788),
             "catalog": providers.catalog()}

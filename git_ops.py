@@ -15,6 +15,126 @@ MAX_DIFF_CHARS = 200_000
 MAX_VERIFY_CHARS = 6_000
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 BRANCH_SAFE = re.compile(r"[^a-zA-Z0-9._-]+")
+HYDRATE_SYMLINK_DIRS = ("node_modules", ".venv", "venv", "vendor", ".pnpm-store")
+ENV_TEMPLATE_NAMES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+
+
+def _ensure_local_git_excludes(wt_dir: Path, rel_paths: list[str]) -> None:
+    """Ensure hydrated symlinks/env files are ignored by Git even if the repo lacks a .gitignore entry."""
+    if not rel_paths:
+        return
+    need: list[str] = []
+    for rel in rel_paths:
+        chk = run_git(wt_dir, "check-ignore", "-q", rel, timeout=5)
+        if chk.returncode != 0:
+            need.append("/" + rel.lstrip("/"))
+    if not need:
+        return
+    cd = run_git(wt_dir, "rev-parse", "--git-common-dir", timeout=10)
+    if cd.returncode != 0 or not cd.stdout.strip():
+        return
+    common_dir = (wt_dir / cd.stdout.strip()).resolve()
+    excl_file = common_dir / "info" / "exclude"
+    try:
+        excl_file.parent.mkdir(parents=True, exist_ok=True)
+        existing = excl_file.read_text(encoding="utf-8", errors="replace") if excl_file.is_file() else ""
+        existing_lines = {ln.strip() for ln in existing.splitlines()}
+        additions = [entry for entry in need if entry not in existing_lines]
+        if additions:
+            prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+            excl_file.write_text(existing + prefix + "\n".join(additions) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def hydrate_worktree(proj: Path, wt_dir: Path) -> list[str]:
+    """Inherit untracked dependencies (node_modules/.venv symlinks), .env*, and .worktreeinclude into wt_dir."""
+    proj = proj.resolve()
+    wt_dir = wt_dir.resolve()
+    hydrated: list[str] = []
+    excluded: list[str] = []
+
+    # 1. Zero-copy symlink of heavy dependency directories
+    for d in HYDRATE_SYMLINK_DIRS:
+        src = proj / d
+        dst = wt_dir / d
+        if dst.exists() or dst.is_symlink() or not src.is_dir():
+            continue
+        try:
+            resolved = src.resolve()
+            if not resolved.is_relative_to(proj) or not resolved.is_dir():
+                continue
+            os.symlink(resolved, dst)
+            hydrated.append(d)
+            excluded.append(d)
+        except OSError:
+            continue
+
+    # 2. Safe copy of top-level local .env* files (mode 0600, never symlinked outside proj, never committed)
+    try:
+        entries = sorted(proj.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entries = []
+    for src in entries:
+        name = src.name
+        if not (name == ".env" or name.startswith(".env.")):
+            continue
+        if name.lower() in ENV_TEMPLATE_NAMES:
+            continue
+        dst = wt_dir / name
+        if dst.exists() or dst.is_symlink() or src.is_symlink():
+            continue
+        try:
+            resolved = src.resolve()
+            if not resolved.is_relative_to(proj) or not resolved.is_file() or resolved.stat().st_size > 256 * 1024:
+                continue
+            shutil.copy2(resolved, dst)
+            os.chmod(dst, 0o600)
+            hydrated.append(name)
+            excluded.append(name)
+        except OSError:
+            continue
+
+    # 3. Optional .worktreeinclude glob support (compatible with T3 Code / Cursor conventions)
+    inc_file = proj / ".worktreeinclude"
+    if inc_file.is_file() and not inc_file.is_symlink():
+        try:
+            raw_inc = inc_file.read_text(encoding="utf-8", errors="replace")[:16384]
+        except OSError:
+            raw_inc = ""
+        for line in raw_inc.splitlines():
+            pat = line.strip()
+            if not pat or pat.startswith("#") or pat.startswith("!") or ".." in pat or pat.startswith("/"):
+                continue
+            try:
+                matches = list(proj.glob(pat))[:40]
+            except (OSError, ValueError):
+                continue
+            for m in matches:
+                if m.is_symlink() or not m.is_file():
+                    continue
+                try:
+                    res_m = m.resolve()
+                    if not res_m.is_relative_to(proj) or res_m.stat().st_size > 1024 * 1024:
+                        continue
+                    rel = res_m.relative_to(proj)
+                    if ".git" in rel.parts:
+                        continue
+                    dst_m = wt_dir / rel
+                    if dst_m.exists() or dst_m.is_symlink():
+                        continue
+                    dst_m.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(res_m, dst_m)
+                    if dst_m.name == ".env" or dst_m.name.startswith(".env."):
+                        os.chmod(dst_m, 0o600)
+                    rel_str = rel.as_posix()
+                    hydrated.append(rel_str)
+                    excluded.append(rel_str)
+                except OSError:
+                    continue
+
+    _ensure_local_git_excludes(wt_dir, excluded)
+    return hydrated
 
 
 def run_git(cwd: Path | str, *args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
@@ -79,13 +199,17 @@ def create_worktree(project_dir: Path | str, hub_root: Path | str, task_id: str,
         r = run_git(proj, "worktree", "add", "-q", "--orphan", "-b", branch, str(wt_dir), timeout=60)
         base_commit = ""
         if r.returncode == 0:
-            # Copy untracked starter files from an unborn repo into the orphan worktree so agents see them.
+            # Copy untracked starter files from an unborn repo into the orphan worktree so agents see them
+            # (heavy dependency dirs and live .env* are handled safely right below by hydrate_worktree).
             for item in proj.iterdir():
-                if item.name == ".git":
+                iname = item.name
+                if iname == ".git" or iname in HYDRATE_SYMLINK_DIRS or item.is_symlink():
                     continue
-                dst = wt_dir / item.name
+                if (iname == ".env" or iname.startswith(".env.")) and iname.lower() not in ENV_TEMPLATE_NAMES:
+                    continue
+                dst = wt_dir / iname
                 if item.is_dir():
-                    shutil.copytree(item, dst, dirs_exist_ok=True)
+                    shutil.copytree(item, dst, symlinks=False, dirs_exist_ok=True)
                 elif item.is_file():
                     shutil.copy2(item, dst)
             run_git(wt_dir, "add", "-A", timeout=60)
@@ -103,12 +227,15 @@ def create_worktree(project_dir: Path | str, hub_root: Path | str, task_id: str,
     if wt_gitdir.returncode == 0 and wt_gitdir.stdout.strip():
         (Path(wt_gitdir.stdout.strip()) / GIT_MARK).write_text("worktree managed by Agent Team Hub\n", encoding="utf-8")
 
-    note = f"Git 隔离沙盒已开启（分支 {branch}）：AI 在独立工作区修改并自动存快照，不影响你主目录的当前文件，完成后可审阅 Diff 并一键合并"
+    hydrated = hydrate_worktree(proj, wt_dir)
+    hyd_txt = f"；已自动继承环境：{', '.join(hydrated[:6])}" + (" 等" if len(hydrated) > 6 else "") if hydrated else ""
+    note = f"Git 隔离沙盒已开启（分支 {branch}{hyd_txt}）：AI 在独立工作区修改并自动存快照，不影响你主目录的当前文件，完成后可审阅 Diff 并一键合并"
     return {
         "worktree_dir": str(wt_dir),
         "branch": branch,
         "base_commit": base_commit,
         "target_branch": info["branch"],
+        "hydrated": hydrated,
         "note": note,
     }
 
