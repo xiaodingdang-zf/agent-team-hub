@@ -352,6 +352,8 @@ class Hub:
         self._notified_states: dict[str, str] = {}
         self._remote_server: ThreadingHTTPServer | None = None
         self._remote_port_bound: int = 0
+        self._remote_host_bound: str = ""
+        self._remote_mode_bound: str = ""
         self._pair_state: dict | None = None
         self._pair_rate: dict[str, list[float]] = {}
         self._remote_sessions: dict[str, dict] = settings_mod.load_remote_sessions(self._sessions_dir())
@@ -417,7 +419,14 @@ class Hub:
                 threading.Thread(target=self._warm_cli_models, daemon=True).start()
             if self._is_prod and self.settings.get("remote_enabled"):
                 try:
-                    self._sync_remote_server(True, int(self.settings.get("remote_port") or 8788))
+                    self._sync_remote_server(
+                        True,
+                        int(self.settings.get("remote_port") or 8788),
+                        bind_mode=str(self.settings.get("remote_bind_mode") or "tailscale"),
+                        bind_host=str(self.settings.get("remote_bind_host") or ""),
+                    )
+                except ValueError as exc:
+                    logging.warning("Remote companion auto-start skipped (fail-closed): %s", exc)
                 except Exception:
                     logging.exception("Failed to auto-start remote companion listener")
 
@@ -4533,7 +4542,49 @@ class Hub:
             raw_sess = self._issue_remote_session(user_agent=user_agent)
             return 200, {"ok": True}, raw_sess
 
-    def _sync_remote_server(self, enabled: bool, port: int, rotate: bool = False) -> int:
+    def _resolve_remote_bind_address(self, bind_mode: str = "", bind_host: str = "") -> tuple[str, str]:
+        mode = str(bind_mode or "tailscale").strip().lower()
+        host = str(bind_host or "").strip()
+        if host in ("0.0.0.0", "::", "*") or mode in ("0.0.0.0", "all", "wildcard", "*"):
+            raise ValueError("安全策略禁止绑定通配地址 0.0.0.0 / ::；必须指定单一的 Tailscale 或局域网网卡 IP")
+        if mode not in ("tailscale", "lan", "loopback"):
+            raise ValueError(f"不支持的远程绑定模式：{mode}")
+        if mode == "loopback":
+            if host and host != "127.0.0.1":
+                raise ValueError("loopback 模式仅允许绑定 127.0.0.1")
+            return "loopback", "127.0.0.1"
+        ips = extras.detect_network_ips()
+        if mode == "tailscale":
+            ts_ips = ips.get("tailscale") or []
+            if not ts_ips:
+                raise ValueError(
+                    "未检测到可用的 Tailscale 网卡地址（100.x.x.x）。默认安全策略严格禁止自动回退到 0.0.0.0 或普通局域网明文 HTTP；"
+                    "请先启动并登录 Tailscale，或在确认处于受信任家庭/私有网络后显式选择具体的「局域网 Wi-Fi 网卡 IP」"
+                )
+            if host:
+                if host not in ts_ips:
+                    raise ValueError(f"选定的 Tailscale IP ({host}) 当前不在本机在线网卡列表中（可用：{', '.join(ts_ips)}），已拒绝监听")
+                return "tailscale", host
+            return "tailscale", ts_ips[0]
+        # mode == "lan": explicit opt-in only, must specify an active LAN IP
+        lan_ips = ips.get("lan") or []
+        if not lan_ips:
+            raise ValueError("未检测到本机可用的局域网 IPv4 地址，无法开启局域网监听")
+        if not host:
+            raise ValueError("开启普通局域网明文 HTTP 监听必须明确指定要绑定的本机局域网网卡 IP（如 192.168.x.x）")
+        if host not in lan_ips:
+            raise ValueError(f"选定的局域网 IP ({host}) 当前不在本机在线网卡列表中（可用：{', '.join(lan_ips)}），已拒绝监听")
+        return "lan", host
+
+    def _sync_remote_server(
+        self,
+        enabled: bool,
+        port: int,
+        rotate: bool = False,
+        bind_mode: str = "",
+        bind_host: str = "",
+        bearer_hash: str | None = None,
+    ) -> int:
         old_to_stop = None
         with self.lock:
             if not enabled:
@@ -4541,34 +4592,58 @@ class Hub:
                 old_to_stop = self._remote_server
                 self._remote_server = None
                 self._remote_port_bound = 0
+                self._remote_host_bound = ""
+                self._remote_mode_bound = ""
         if not enabled:
             self._wake_sse_waiters()
             if old_to_stop is not None:
                 old_to_stop.shutdown()
                 old_to_stop.server_close()
             return 0
+        eff_mode, eff_host = self._resolve_remote_bind_address(
+            bind_mode or str(self.settings.get("remote_bind_mode") or "tailscale"),
+            bind_host if bind_host != "" else str(self.settings.get("remote_bind_host") or ""),
+        )
         if rotate:
             self.revoke_all_remote_sessions()
         with self.lock:
             self._ensure_pairing_credential(refresh=rotate)
-            if self._remote_server is not None and (port == 0 or self._remote_port_bound == port):
+            if (
+                self._remote_server is not None
+                and self._remote_host_bound == eff_host
+                and self._remote_mode_bound == eff_mode
+                and (port == 0 or self._remote_port_bound == port)
+            ):
+                if bearer_hash is not None:
+                    self._remote_server.RequestHandlerClass.remote_bearer_hash = bearer_hash
+                    self._wake_sse_waiters()
                 return self._remote_port_bound
             old_to_stop = self._remote_server
             self._remote_server = None
             self._remote_port_bound = 0
+            self._remote_host_bound = ""
+            self._remote_mode_bound = ""
         if old_to_stop is not None:
             self._wake_sse_waiters()
             old_to_stop.shutdown()
             old_to_stop.server_close()
         with self.lock:
-            remote_cls = type("RemoteHandler", (Handler,), {"hub": self, "remote_token": None, "remote_bearer_hash": None, "_remote_listener": True})
+            remote_cls = type(
+                "RemoteHandler",
+                (Handler,),
+                {"hub": self, "remote_token": None, "remote_bearer_hash": bearer_hash, "_remote_listener": True},
+            )
             try:
-                srv = ThreadingHTTPServer(("127.0.0.1" if os.environ.get("HUB_REMOTE_LOOPBACK") == "1" else "0.0.0.0", port), remote_cls)
+                srv = ThreadingHTTPServer((eff_host, port), remote_cls)
             except OSError as exc:
-                raise ValueError(f"远程端口 {port} 已被占用或无法监听：{exc.strerror or exc}") from exc
+                raise ValueError(
+                    f"无法在选定网卡 {eff_host}:{port} 启动监听：{exc.strerror or exc}（安全策略不回退到 0.0.0.0 或其他网卡）"
+                ) from exc
             actual_port = srv.server_port
             self._remote_server = srv
             self._remote_port_bound = actual_port
+            self._remote_host_bound = eff_host
+            self._remote_mode_bound = eff_mode
             threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, name="remote-companion", daemon=True).start()
             return actual_port
 
@@ -4576,31 +4651,56 @@ class Hub:
         enabled = self._remote_server is not None
         port = self._remote_port_bound or int(self.settings.get("remote_port") or 8788)
         ips = extras.detect_network_ips()
+        interfaces: list[dict] = []
+        for ip in ips["tailscale"]:
+            interfaces.append({
+                "mode": "tailscale",
+                "host": ip,
+                "encrypted": True,
+                "label": f"Tailscale 加密隧道 ({ip})",
+                "label_en": f"Tailscale Encrypted ({ip})",
+            })
+        for ip in ips["lan"]:
+            interfaces.append({
+                "mode": "lan",
+                "host": ip,
+                "encrypted": False,
+                "label": f"局域网 Wi-Fi 明文 HTTP ({ip})",
+                "label_en": f"LAN Wi-Fi Plain HTTP ({ip})",
+            })
         urls: list[dict] = []
-        if enabled:
+        if enabled and self._remote_host_bound:
             pair = self._ensure_pairing_credential(refresh=refresh_pair)
             ticket = pair["ticket"]
             pair_code = pair["code_display"]
             ttl_left = max(0, int(round(pair["expires_at"] - time.time())))
-            for ip in ips["tailscale"]:
-                urls.append({"kind": "tailscale", "host": ip, "label": f"Tailscale 异地直连 ({ip})", "url": f"http://{ip}:{port}/?pair={ticket}"})
-            for ip in ips["lan"]:
-                urls.append({"kind": "lan", "host": ip, "label": f"局域网 Wi-Fi ({ip})", "url": f"http://{ip}:{port}/?pair={ticket}"})
-            if not urls:
-                urls.append({"kind": "local", "host": "127.0.0.1", "label": "本机测试 (127.0.0.1)", "url": f"http://127.0.0.1:{port}/?pair={ticket}"})
-            chosen_item = next((u for u in urls if preferred_target and preferred_target in (u["host"], u["kind"], u["url"])), urls[0])
-            chosen = chosen_item["url"]
+            bound_h = self._remote_host_bound
+            bound_m = self._remote_mode_bound or "tailscale"
+            lbl = (
+                f"Tailscale 加密隧道 ({bound_h})"
+                if bound_m == "tailscale"
+                else (f"局域网明文 HTTP ({bound_h})" if bound_m == "lan" else f"本机回环 ({bound_h})")
+            )
+            chosen = f"http://{bound_h}:{port}/?pair={ticket}"
+            urls.append({"kind": bound_m, "host": bound_h, "label": lbl, "url": chosen})
             qr_svg = extras.render_qr_svg(chosen)
         else:
             chosen = ""
             qr_svg = ""
             pair_code = ""
             ttl_left = 0
+        cfg_mode = self._remote_mode_bound or str(self.settings.get("remote_bind_mode") or "tailscale")
+        cfg_host = self._remote_host_bound or str(self.settings.get("remote_bind_host") or "")
         return {
             "enabled": enabled,
             "port": port,
+            "bind_mode": cfg_mode,
+            "bind_host": cfg_host,
+            "bound_host": self._remote_host_bound,
+            "transport_encrypted": bool(enabled and self._remote_mode_bound == "tailscale"),
             "tailscale_ips": ips["tailscale"],
             "lan_ips": ips["lan"],
+            "interfaces": interfaces,
             "urls": urls,
             "selected_url": chosen,
             "qr_svg": qr_svg,
@@ -4626,8 +4726,23 @@ class Hub:
             raise ValueError("远程端口必须是整数") from None
         if port != 0 and not (1024 <= port <= 65535) or port == 8787:
             raise ValueError("远程伴侣端口需在 1024–65535 之间，且不能与主控端口 8787 相同")
-        actual_port = self._sync_remote_server(enabled, port, rotate=rotate)
+        req_mode = str(data.get("bind_mode") or "").strip().lower()
+        req_host = str(data.get("bind_host") or "").strip()
+        if not req_mode and os.environ.get("HUB_REMOTE_LOOPBACK") == "1":
+            req_mode, req_host = "loopback", "127.0.0.1"
+        eff_mode = req_mode or str(self.settings.get("remote_bind_mode") or "tailscale")
+        eff_host = req_host if ("bind_host" in data or req_mode) else str(self.settings.get("remote_bind_host") or "")
+        actual_port = self._sync_remote_server(
+            enabled,
+            port,
+            rotate=rotate,
+            bind_mode=eff_mode,
+            bind_host=eff_host,
+        )
         self.settings["remote_enabled"] = enabled
+        if enabled:
+            self.settings["remote_bind_mode"] = self._remote_mode_bound
+            self.settings["remote_bind_host"] = self._remote_host_bound if self._remote_mode_bound != "loopback" else ""
         if actual_port:
             self.settings["remote_port"] = actual_port
         elif port:
@@ -4925,6 +5040,8 @@ class Hub:
         srv = self._remote_server
         self._remote_server = None
         self._remote_port_bound = 0
+        self._remote_host_bound = ""
+        self._remote_mode_bound = ""
         self._wake_sse_waiters()
         if srv is not None:
             try:
@@ -5656,37 +5773,71 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--root", type=Path, default=ROOT)
-    parser.add_argument("--remote", action="store_true", help="Allow authenticated LAN/Tailscale mobile access with a random token")
-    parser.add_argument("--remote-token", default="", help="Explicit access token for --remote mode")
+    parser.add_argument("--remote", action="store_true", help="Enable isolated remote companion listener (Tailscale by default)")
+    parser.add_argument("--remote-port", type=int, default=8788, help="Port for isolated remote companion listener (default: 8788)")
+    parser.add_argument("--remote-bind", choices=("tailscale", "lan", "loopback"), default="tailscale", help="Interface mode for --remote (default: tailscale, fail-closed)")
+    parser.add_argument("--remote-host", default="", help="Specific Tailscale or LAN IPv4 address to bind (0.0.0.0 is forbidden)")
+    parser.add_argument("--remote-token", default="", help="Optional Bearer token (>=16 chars) for headless Scheme-1 read/cancel scripts")
     parser.add_argument("--fake-agents", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.host != "127.0.0.1":
+        parser.error("Primary admin listener (--host) must remain 127.0.0.1; use --remote with --remote-bind/--remote-host for remote companion access")
+    if args.remote_host in ("0.0.0.0", "::", "*"):
+        parser.error("Wildcard 0.0.0.0 / :: binding is prohibited; specify a single Tailscale or LAN interface IP")
+    bearer_hash = None
     if args.remote:
-        bind_host = "0.0.0.0" if args.host == "127.0.0.1" else args.host
-        token = args.remote_token.strip() or secrets.token_urlsafe(24)
-        if len(token) < 16:
-            parser.error("--remote-token must be at least 16 characters")
-        Handler.remote_token = token
-    else:
-        if args.host != "127.0.0.1": parser.error("Only 127.0.0.1 is allowed (pass --remote to enable token-protected LAN/Tailscale access)")
-        bind_host = "127.0.0.1"
-        Handler.remote_token = None
+        if args.remote_port != 0 and (not (1024 <= args.remote_port <= 65535) or args.remote_port == args.port):
+            parser.error("--remote-port must be in 1024..65535 and different from --port")
+        raw_btok = args.remote_token.strip()
+        if raw_btok:
+            if len(raw_btok) < 16:
+                parser.error("--remote-token must be at least 16 characters")
+            bearer_hash = hashlib.sha256(raw_btok.encode("utf-8")).hexdigest()
+            print("[Agent Team Hub] Warning: --remote-token on CLI argv may be visible in local process listings; Bearer shares the read-only/cancel companion boundary.", file=sys.stderr, flush=True)
+    Handler.remote_token = None
+    Handler.remote_bearer_hash = None
     if args.fake_agents and os.environ.get("HUB_TEST_MODE") != "1": parser.error("Fake agents require HUB_TEST_MODE=1")
     log_dir = args.root / "logs"; log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(log_dir / "hub.log", maxBytes=2_000_000, backupCount=3)],
                         format="%(asctime)s %(levelname)s %(message)s")
     adapters = None
     if args.fake_agents:
-        import sys
         fake = str(ROOT / "tests" / "fake_agent.py")
         adapters = {name: Adapter(name, [sys.executable, fake], timeout=3) for name in ("fake_a", "fake_b")}
+    hub = None
     try:
         hub = Hub(args.root, adapters=adapters)
         Handler.hub = hub
-        server = ThreadingHTTPServer((bind_host, args.port), Handler)
         if args.remote:
-            ip = _lan_ip()
-            print(f"\n[Agent Team Hub] 手机/远程审批已开启（Token 鉴权）：\n  http://{ip}:{args.port}/?token={Handler.remote_token}\n", flush=True)
+            try:
+                rport = hub._sync_remote_server(
+                    True,
+                    args.remote_port,
+                    bind_mode=args.remote_bind,
+                    bind_host=args.remote_host,
+                    bearer_hash=bearer_hash,
+                )
+            except ValueError as exc:
+                hub.close()
+                parser.error(str(exc))
+            st_rem = hub.remote_status()
+            transport_note = (
+                "Tailscale WireGuard 加密隧道 / Encrypted tailnet"
+                if st_rem["transport_encrypted"]
+                else "⚠️ 明文 HTTP（无传输层加密，仅限受信任网络） / Plaintext HTTP (unencrypted)"
+            )
+            print(
+                f"\n[Agent Team Hub] 远程只读/止损伴侣已开启（精确绑定 {st_rem['bound_host']}:{rport} · {transport_note}）：\n"
+                f"  一次性配对页（5 分钟有效 · 单次兑换）：{st_rem['selected_url']}\n"
+                f"  手动 8 位配对码：{st_rem['pair_code']}\n",
+                flush=True,
+            )
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except SystemExit:
+        raise
     except Exception:
+        if hub is not None:
+            hub.close()
         logging.exception("Service startup failed")
         raise
     def stop_server(signum, frame):

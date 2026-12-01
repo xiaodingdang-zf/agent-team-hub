@@ -487,6 +487,196 @@ class RemoteSecurityTests(unittest.TestCase):
         conn3.close()
         self.assertNotIn("POST_SHUTDOWN_SECRET_3", rest3)
 
+    def test_checkpoint_d_exact_ip_binding_tailscale_fail_closed_no_wildcard_and_cli_parity(self):
+        import subprocess
+        import extras
+
+        # Temporarily clear HUB_REMOTE_LOOPBACK to test real default Tailscale fail-closed behavior!
+        with mock.patch.dict(os.environ, {"HUB_REMOTE_LOOPBACK": ""}):
+            # 1. No Tailscale IP available -> default bind_mode='tailscale' MUST fail closed (400), NEVER falling back to LAN or 0.0.0.0!
+            with mock.patch.object(extras, "detect_network_ips", return_value={"tailscale": [], "lan": ["192.168.1.88"]}):
+                sc_fail, _, raw_fail = self._http(
+                    self.lport,
+                    "POST",
+                    "/api/remote",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"enabled": True, "port": 0}),
+                )
+                self.assertEqual(sc_fail, 400)
+                self.assertIn("Tailscale", json.loads(raw_fail)["error"])
+                self.assertIsNone(self.hub._remote_server)
+
+                # 2. Wildcard 0.0.0.0 or :: is unconditionally rejected
+                for bad_body in (
+                    {"enabled": True, "port": 0, "bind_mode": "lan", "bind_host": "0.0.0.0"},
+                    {"enabled": True, "port": 0, "bind_mode": "all", "bind_host": "0.0.0.0"},
+                    {"enabled": True, "port": 0, "bind_mode": "lan", "bind_host": ""},
+                    {"enabled": True, "port": 0, "bind_mode": "lan", "bind_host": "192.168.1.99"},
+                ):
+                    sc_w, _, _ = self._http(
+                        self.lport,
+                        "POST",
+                        "/api/remote",
+                        headers={"Content-Type": "application/json"},
+                        body=json.dumps(bad_body),
+                    )
+                    self.assertEqual(sc_w, 400, f"Expected 400 for {bad_body}, got {sc_w}")
+                    self.assertIsNone(self.hub._remote_server)
+
+            # 3. When Tailscale IP exists, default binds ONLY to that exact Tailscale IP (verified via mocked Server class, never opening 0.0.0.0!)
+            bound_addrs = []
+
+            class FakeBoundServer:
+                def __init__(self, addr, handler_cls):
+                    bound_addrs.append(addr)
+                    self.server_port = 18991
+                    self.RequestHandlerClass = handler_cls
+
+                def serve_forever(self, **kw):
+                    pass
+
+                def shutdown(self):
+                    pass
+
+                def server_close(self):
+                    pass
+
+            with mock.patch.object(extras, "detect_network_ips", return_value={"tailscale": ["100.88.77.66"], "lan": ["192.168.1.88"]}), \
+                 mock.patch("hub.ThreadingHTTPServer", FakeBoundServer):
+                sc_ts, _, raw_ts = self._http(
+                    self.lport,
+                    "POST",
+                    "/api/remote",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"enabled": True, "port": 18991}),
+                )
+                self.assertEqual(sc_ts, 200)
+                d_ts = json.loads(raw_ts)
+                self.assertEqual(bound_addrs[-1], ("100.88.77.66", 18991))
+                self.assertEqual(d_ts["bound_host"], "100.88.77.66")
+                self.assertTrue(d_ts["transport_encrypted"])
+                self.assertTrue(d_ts["selected_url"].startswith("http://100.88.77.66:18991/?pair="))
+
+                # Explicit LAN selection binds ONLY to that exact LAN IP and marks transport_encrypted=False
+                sc_lan, _, raw_lan = self._http(
+                    self.lport,
+                    "POST",
+                    "/api/remote",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"enabled": True, "port": 18992, "bind_mode": "lan", "bind_host": "192.168.1.88"}),
+                )
+                self.assertEqual(sc_lan, 200)
+                d_lan = json.loads(raw_lan)
+                self.assertEqual(bound_addrs[-1], ("192.168.1.88", 18992))
+                self.assertFalse(d_lan["transport_encrypted"])
+                self.hub._sync_remote_server(False, 0)
+
+        # 4. CLI --remote parity: rejects --remote-host 0.0.0.0 and fails closed when Tailscale is absent!
+        hub_py = str(Path(__file__).resolve().parents[1] / "hub.py")
+        cli_env = {
+            **os.environ,
+            "HUB_TEST_MODE": "1",
+            "AGENT_HUB_CONFIG": str(self.base / "cli_cfg"),
+            "AGENT_HUB_DEV_ROOT": str(self.dev_root),
+            "HUB_REMOTE_LOOPBACK": "",
+        }
+        p_wild = subprocess.run(
+            [sys.executable, hub_py, "--root", str(self.base / "cli_root"), "--port", "0", "--fake-agents", "--remote", "--remote-host", "0.0.0.0"],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        self.assertNotEqual(p_wild.returncode, 0)
+        self.assertIn("0.0.0.0", p_wild.stderr)
+
+        p_no_ts = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, unittest.mock as m; sys.path.insert(0, %r); import extras, hub; "
+                    "sys.argv = ['hub.py', '--root', %r, '--port', '0', '--fake-agents', '--remote']; "
+                    "p = m.patch.object(extras, 'detect_network_ips', return_value={'tailscale': [], 'lan': ['192.168.1.88']}); "
+                    "p.start(); hub.main()"
+                )
+                % (str(Path(__file__).resolve().parents[1]), str(self.base / "cli_nots")),
+            ],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        self.assertNotEqual(p_no_ts.returncode, 0)
+        self.assertIn("Tailscale", p_no_ts.stderr)
+
+        # CLI --remote on loopback prints short-lived ?pair= URL (never ?token=) and enforces Scheme 1 on Bearer
+        cli_proc = subprocess.Popen(
+            [
+                sys.executable,
+                hub_py,
+                "--root",
+                str(self.base / "cli_ok"),
+                "--port",
+                "0",
+                "--fake-agents",
+                "--remote",
+                "--remote-bind",
+                "loopback",
+                "--remote-port",
+                "0",
+                "--remote-token",
+                "cli_bearer_test_secret_12345",
+            ],
+            env=cli_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            out_lines = []
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                ln = cli_proc.stdout.readline()
+                if ln:
+                    out_lines.append(ln)
+                if any("手动 8 位配对码" in x for x in out_lines):
+                    break
+            stdout_joined = "".join(out_lines)
+            self.assertIn("?pair=", stdout_joined)
+            self.assertNotIn("?token=", stdout_joined)
+            self.assertNotIn("cli_bearer_test_secret_12345", stdout_joined)
+            # Extract loopback remote port from output URL and verify Bearer cannot POST /api/tasks (403)
+            import re as _re
+            m_url = _re.search(r"http://127\.0\.0\.1:(\d+)/\?pair=", stdout_joined)
+            self.assertIsNotNone(m_url)
+            cli_rport = int(m_url.group(1))
+            sc_b_state, _, _ = self._http(
+                cli_rport,
+                "GET",
+                "/api/state",
+                headers={"Host": f"127.0.0.1:{cli_rport}", "Authorization": "Bearer cli_bearer_test_secret_12345"},
+            )
+            self.assertEqual(sc_b_state, 200)
+            sc_b_task, _, _ = self._http(
+                cli_rport,
+                "POST",
+                "/api/tasks",
+                headers={
+                    "Host": f"127.0.0.1:{cli_rport}",
+                    "Authorization": "Bearer cli_bearer_test_secret_12345",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"title": "x", "goal": "g", "agents": ["fake_a"], "mode": "pipeline"}),
+            )
+            self.assertEqual(sc_b_task, 403)
+        finally:
+            cli_proc.terminate()
+            try:
+                cli_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cli_proc.kill()
+
 
 if __name__ == "__main__":
     unittest.main()

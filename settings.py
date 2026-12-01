@@ -37,6 +37,8 @@ DEFAULTS = {
     "max_rework": 4,
     "remote_enabled": False,
     "remote_port": 8788,
+    "remote_bind_mode": "tailscale",
+    "remote_bind_host": "",
 }
 
 
@@ -172,6 +174,14 @@ def load() -> dict:
         data["remote_port"] = rp if 1024 <= rp <= 65535 else 8788
     except (TypeError, ValueError):
         data["remote_port"] = 8788
+    bm = str(data.get("remote_bind_mode") or "tailscale").strip().lower()
+    data["remote_bind_mode"] = bm if bm in ("tailscale", "lan", "loopback") else "tailscale"
+    bh = str(data.get("remote_bind_host") or "").strip()
+    data["remote_bind_host"] = (
+        bh
+        if (bh and bh not in ("0.0.0.0", "::", "*") and len(bh) <= 64 and all(c in "0123456789." for c in bh))
+        else ""
+    )
     return data
 
 
