@@ -13,6 +13,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
@@ -163,8 +164,12 @@ def _git(cwd, *args, timeout=60):
                            "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
 
 
-def ensure_project_repo(path) -> str:
-    """Make sure a dev-mode project dir is a git repo. Returns a short human note; never raises."""
+def ensure_project_repo(path, protect: list[str] | None = None) -> str:
+    """Make sure a dev-mode project dir is a git repo. Returns a short human note.
+
+    Selected local files in `protect` are Git-excluded BEFORE the very first commit; protection failures raise
+    ValueError (fail closed) instead of committing.
+    """
     p = Path(path)
     try:
         top = _git(p, "rev-parse", "--show-toplevel", timeout=15)
@@ -174,10 +179,20 @@ def ensure_project_repo(path) -> str:
             return f"已是你自己的 git 仓库（{top.stdout.strip()}）：平台不自动提交，请自己管理"
         r = _git(p, "init", "-q", timeout=30)
         if r.returncode: return "git 初始化失败，未存快照：" + (r.stderr.strip()[-160:] or "未知原因")
-        if not (p / ".gitignore").exists(): (p / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
-        gitdir = Path(_git(p, "rev-parse", "--absolute-git-dir", timeout=15).stdout.strip())
-        (gitdir / GIT_MARK).write_text("created by Agent Team Hub\n", encoding="utf-8")
-        git_ops.exclude_sensitive_untracked(p)
+        created_gitignore = not (p / ".gitignore").exists()
+        try:
+            if created_gitignore:
+                (p / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
+            gitdir = Path(_git(p, "rev-parse", "--absolute-git-dir", timeout=15).stdout.strip())
+            (gitdir / GIT_MARK).write_text("created by Agent Team Hub\n", encoding="utf-8")
+            git_ops.protect_local_paths(p, protect)
+            git_ops.exclude_sensitive_untracked(p)
+            git_ops.assert_protected(p, "初始快照")
+        except Exception:
+            shutil.rmtree(p / ".git", ignore_errors=True)
+            if created_gitignore:
+                (p / ".gitignore").unlink(missing_ok=True)
+            raise
         _git(p, "add", "-A", timeout=120)
         c = _git(p, "commit", "-q", "--allow-empty", "-m", "[hub] 初始快照", timeout=120)
         if c.returncode: return "已初始化 git，但初始快照失败：" + (c.stderr.strip()[-160:] or "未知原因")
@@ -192,9 +207,10 @@ def git_snapshot(path, message: str) -> bool:
     try:
         gitdir = _git(p, "rev-parse", "--absolute-git-dir", timeout=15)
         if gitdir.returncode or not (Path(gitdir.stdout.strip()) / GIT_MARK).exists(): return False
-        inh = git_ops.load_inherited_manifest(p)
-        if inh:
-            git_ops._ensure_local_git_excludes(p.resolve(), sorted(inh))
+        problems = git_ops.verify_protection(p)
+        if problems:
+            logging.error("git snapshot refused in %s: protected local files not safely excluded (%d issue(s))", p, len(problems))
+            return False
         git_ops.exclude_sensitive_untracked(p)
         _git(p, "add", "-A", timeout=120)
         return _git(p, "commit", "-q", "-m", message[:200], timeout=120).returncode == 0
@@ -803,15 +819,25 @@ class Hub:
             Path(project_dir).mkdir(parents=True, exist_ok=True)
             if clean_inherit:
                 clean_inherit = git_ops.validate_inherit_files(clean_inherit, project_dir)
-            git_note = ensure_project_repo(project_dir)
+            git_note = ensure_project_repo(project_dir, protect=clean_inherit)
+            git_ops.protect_local_paths(project_dir, clean_inherit)
+            git_ops.assert_protected(project_dir, "任务开始前快照")
             git_snapshot(project_dir, f"[hub] 任务开始前：{title[:60]}")
             info = git_ops.repo_info(project_dir)
             base_commit = info.get("head") or ""
             if mode == "arena":
                 slots = {}
-                for c in contenders:
-                    wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=c, inherit_files=clean_inherit)
-                    slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
+                created_wts: list[dict] = []
+                try:
+                    for c in contenders:
+                        wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=c, inherit_files=clean_inherit)
+                        created_wts.append(wt)
+                        slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
+                except Exception:
+                    for wt_done in created_wts:
+                        git_ops.cleanup_worktree(project_dir, wt_done["worktree_dir"])
+                        git_ops.run_git(project_dir, "branch", "-D", wt_done["branch"], timeout=15)
+                    raise
                 arena_meta = {"contenders": contenders, "judge": leader, "slots": slots, "winner": "", "recommended": ""}
                 inh_tag = f"；已按选择复制本地文件：{', '.join(clean_inherit[:5])}" if clean_inherit else "；默认未复制 .env* 与本地私有文件"
                 git_note = f"竞技场隔离沙盒：已为 {', '.join(contenders)} 各创建独立 Git Worktree 分支并行开发{inh_tag}"
@@ -2636,6 +2662,8 @@ class Hub:
             req_inherit = git_ops.validate_inherit_files(data.get("inherit_files"))
             if req_inherit and not project_dir:
                 raise ValueError("只有填写了落地项目目录才能选择继承本地文件")
+            if req_inherit and not use_worktree:
+                raise ValueError("未开启 Git Worktree 沙盒时无需选择继承本地文件")
 
             deliverables = self._collect_task_deliverables(task)
             digest_parts: list[str] = []
@@ -2756,7 +2784,9 @@ class Hub:
                 req_inherit = git_ops.validate_inherit_files(req_inherit, project_dir)
             else:
                 req_inherit = []
-            git_note = ensure_project_repo(project_dir)
+            git_note = ensure_project_repo(project_dir, protect=req_inherit)
+            git_ops.protect_local_paths(project_dir, req_inherit)
+            git_ops.assert_protected(project_dir, "实装阶段开始前快照")
             git_snapshot(project_dir, f"[hub] 实装阶段开始前：{task['title'][:50]}")
             info = git_ops.repo_info(project_dir)
             base_commit = info.get("head") or ""
@@ -3511,12 +3541,24 @@ class Hub:
             all_ags = list(contenders) + ([chosen_leader] if chosen_leader and chosen_leader not in contenders else [])
             slots: dict = {}
             if has_dev:
+                created_wts: list[dict] = []
+                inherit_err = ""
                 for c in contenders:
                     try:
                         wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"], suffix=c, inherit_files=task_inherit)
+                        created_wts.append(wt)
                         slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
-                    except Exception:
+                    except Exception as exc:
+                        if task_inherit:
+                            inherit_err = str(exc)[:200]
+                            break
                         slots[c] = {"status": "queued"}
+                if inherit_err:
+                    for wt_done in created_wts:
+                        git_ops.cleanup_worktree(task["project_dir"], wt_done["worktree_dir"])
+                        git_ops.run_git(task["project_dir"], "branch", "-D", wt_done["branch"], timeout=15)
+                    self._fail_inherit(task, inherit_err)
+                    return
                 inh_tag = f"；已按选择复制本地文件：{', '.join(task_inherit[:5])}" if task_inherit else "；默认未复制 .env* 与本地私有文件"
                 git_note = f"竞技场隔离沙盒：已自动为 {', '.join(contenders)} 创建独立 Git Worktree 分支并行比稿{inh_tag}"
             else:
@@ -3542,6 +3584,9 @@ class Hub:
                 wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"], inherit_files=task_inherit)
                 wt_dir, wt_branch, base_sha, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
             except Exception as exc:
+                if task_inherit:
+                    self._fail_inherit(task, str(exc)[:200])
+                    return
                 git_note = f"Worktree 创建跳过，直接在项目目录运行（{str(exc)[:80]}）"
 
         if strategy in ("single", "pipeline"):
@@ -3582,6 +3627,15 @@ class Hub:
             self._leader_queue(fresh, chosen_leader, self._plan_prompt(fresh), "plan", frm=m["to_agent"])
 
     # ================================================================ Git inspection, Diff, Rollback, Merge, PR & Line Review
+    def _fail_inherit(self, task, reason: str):
+        """Fail closed when selected local files cannot be safely protected in a new worktree."""
+        note = f"⛔ 本地文件继承保护失败，已中止任务并清理新建 Worktree（不会自动快照、合并或提 PR）：{reason}"
+        self.db.execute("UPDATE tasks SET status='failed',finished_at=?,git_note=? WHERE id=?", (now(), note, task["id"]))
+        self.db.execute(
+            "INSERT INTO messages(id,task_id,from_agent,to_agent,prompt,status,hop,step_index,kind,sub_index,output,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex, task["id"], "自动门禁", "", "", "done", 0, 0, "note", -1, note, now()),
+        )
+
     def task_git(self, task_id: str, agent: str = "") -> dict:
         with self.lock:
             task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()

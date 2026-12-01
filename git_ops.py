@@ -27,6 +27,7 @@ INHERIT_SKIP_DIRS = {
 MAX_INHERIT_FILES = 32
 MAX_INHERIT_FILE_BYTES = 1024 * 1024
 INHERITED_MANIFEST = "hub-inherited-files.json"
+PROTECTED_MANIFEST = "hub-protected-files.json"
 
 
 def is_local_env_file(name: str) -> bool:
@@ -206,12 +207,7 @@ def untracked_sensitive_paths(proj: Path | str) -> set[str]:
     if not root.is_dir():
         return set()
     root = root.resolve()
-    tracked: set[str] = set()
-    if _gitdir_of(root) is not None:
-        ls = run_git(root, "ls-files", timeout=10)
-        if ls.returncode == 0:
-            tracked = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
-    out: set[str] = set()
+    candidates: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         rel_dir = Path(dirpath).resolve().relative_to(root)
         if len(rel_dir.parts) > 3:
@@ -228,15 +224,19 @@ def untracked_sensitive_paths(proj: Path | str) -> set[str]:
             try:
                 if fp.is_symlink() or not stat.S_ISREG(fp.lstat().st_mode):
                     continue
-                rel_s = fp.resolve(strict=True).relative_to(root).as_posix()
+                candidates.add(fp.resolve(strict=True).relative_to(root).as_posix())
             except OSError:
                 continue
-            if rel_s not in tracked:
-                out.add(rel_s)
     for rel_s in _safe_worktreeinclude_matches(root):
-        if rel_s not in tracked:
-            out.add(rel_s)
-    return out
+        candidates.add(rel_s)
+    if not candidates:
+        return set()
+    tracked: set[str] = set()
+    if _gitdir_of(root) is not None:
+        ls = run_git(root, "ls-files", timeout=10)
+        if ls.returncode == 0:
+            tracked = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
+    return candidates - tracked
 
 
 def exclude_sensitive_untracked(proj: Path | str) -> None:
@@ -353,6 +353,128 @@ def discover_local_worktree_candidates(proj: Path | str) -> dict:
     }
 
 
+def _common_dir(repo: Path | str) -> Path:
+    p = Path(repo)
+    gd = _gitdir_of(p)
+    if gd is not None:
+        cfile = gd / "commondir"
+        try:
+            if cfile.is_file() and not cfile.is_symlink():
+                rel_c = cfile.read_text(encoding="utf-8", errors="replace").strip()
+                if rel_c:
+                    cp = Path(rel_c)
+                    return (cp if cp.is_absolute() else (gd / cp)).resolve()
+            elif not cfile.exists():
+                return gd
+        except OSError:
+            pass
+    cd = run_git(p, "rev-parse", "--git-common-dir", timeout=10)
+    if cd.returncode != 0 or not cd.stdout.strip():
+        raise ValueError("无法定位 Git 公共目录，已中止本地文件继承")
+    raw = Path(cd.stdout.strip())
+    return (raw if raw.is_absolute() else (p / raw)).resolve()
+
+
+def _write_excludes_strict(repo: Path | str, rel_paths: list[str]) -> None:
+    """Append anchored entries to $GIT_COMMON_DIR/info/exclude; raises OSError/ValueError on any failure."""
+    if not rel_paths:
+        return
+    excl_file = _common_dir(repo) / "info" / "exclude"
+    excl_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = excl_file.read_text(encoding="utf-8", errors="replace") if excl_file.is_file() else ""
+    existing_lines = {ln.strip() for ln in existing.splitlines()}
+    additions = ["/" + r.lstrip("/") for r in rel_paths if "/" + r.lstrip("/") not in existing_lines]
+    if additions:
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        excl_file.write_text(existing + prefix + "\n".join(additions) + "\n", encoding="utf-8")
+
+
+def _read_manifest_strict(mf: Path) -> list[str]:
+    if not mf.exists() and not mf.is_symlink():
+        return []
+    if mf.is_symlink() or not mf.is_file():
+        raise ValueError(f"受保护文件清单异常：{mf.name}")
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"受保护文件清单无法读取：{mf.name}") from exc
+    if not isinstance(data, list) or not all(isinstance(x, str) and x for x in data):
+        raise ValueError(f"受保护文件清单格式错误：{mf.name}")
+    return data
+
+
+def _write_manifest_file(mf: Path, rel_paths: list[str]) -> None:
+    merged = sorted(set(_read_manifest_strict(mf)) | set(rel_paths))
+    mf.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+    os.chmod(mf, 0o600)
+    if not set(rel_paths) <= set(_read_manifest_strict(mf)):
+        raise ValueError(f"受保护文件清单写入校验失败：{mf.name}")
+
+
+def _write_protected_manifest(repo: Path | str, rel_paths: list[str]) -> None:
+    _write_manifest_file(_common_dir(repo) / PROTECTED_MANIFEST, rel_paths)
+
+
+def _write_inherited_manifest(wt_gitdir: Path, rel_paths: list[str]) -> None:
+    _write_manifest_file(Path(wt_gitdir) / INHERITED_MANIFEST, rel_paths)
+
+
+def _is_ignored(repo: Path | str, rel: str) -> bool:
+    return run_git(repo, "check-ignore", "-q", "--", rel, timeout=10).returncode == 0
+
+
+def _is_tracked(repo: Path | str, rel: str) -> bool:
+    return run_git(repo, "ls-files", "--error-unmatch", "--", rel, timeout=10).returncode == 0
+
+
+def protect_local_paths(repo_dir: Path | str, rel_paths: list[str] | None) -> None:
+    """Fail-closed: make selected paths ignored by Git BEFORE any snapshot can stage them, then verify."""
+    rels = [r for r in (rel_paths or []) if r]
+    if not rels:
+        return
+    repo = Path(repo_dir).resolve()
+    for rel in rels:
+        if _is_tracked(repo, rel):
+            raise ValueError(f"所选文件已被 Git 跟踪，无法作为本地私有文件保护，已中止：{rel}")
+    try:
+        _write_excludes_strict(repo, rels)
+        _write_protected_manifest(repo, rels)
+    except OSError as exc:
+        raise ValueError(f"写入 Git 排除规则或受保护清单失败，已中止：{exc.strerror or type(exc).__name__}") from exc
+    bad = [r for r in rels if not _is_ignored(repo, r)]
+    if bad:
+        raise ValueError(f"所选文件未能被 Git 排除规则保护，已中止：{', '.join(bad[:5])}")
+
+
+def verify_protection(repo_dir: Path | str) -> list[str]:
+    """Return problems with protected/inherited paths in repo_dir; empty list means every protection holds."""
+    repo = Path(repo_dir)
+    if not repo.is_dir():
+        return []
+    gd = _gitdir_of(repo)
+    if gd is None:
+        return []
+    problems: list[str] = []
+    paths: set[str] = set()
+    try:
+        paths.update(_read_manifest_strict(_common_dir(repo) / PROTECTED_MANIFEST))
+        paths.update(_read_manifest_strict(gd / INHERITED_MANIFEST))
+    except ValueError as exc:
+        return [str(exc)]
+    for rel in sorted(paths):
+        if _is_tracked(repo, rel):
+            problems.append(f"{rel}（已被 Git 跟踪）")
+        elif (repo / rel).exists() and not _is_ignored(repo, rel):
+            problems.append(f"{rel}（未被排除）")
+    return problems
+
+
+def assert_protected(repo_dir: Path | str, action: str) -> None:
+    problems = verify_protection(repo_dir)
+    if problems:
+        raise ValueError(f"本地继承文件的 Git 保护校验失败，已禁止{action}：{'；'.join(problems[:5])}")
+
+
 def _ensure_local_git_excludes(wt_dir: Path, rel_paths: list[str]) -> None:
     """Ensure hydrated symlinks/env files are ignored by Git even if the repo lacks a .gitignore entry."""
     if not rel_paths:
@@ -411,7 +533,13 @@ def hydrate_worktree(proj: Path, wt_dir: Path, inherit_files: list[str] | None =
         except OSError:
             continue
 
-    # 2. Copy ONLY explicitly selected, strictly validated relative file paths (mode 0600, Git-excluded)
+    # 2. Copy ONLY explicitly selected, strictly validated relative file paths (mode 0600, Git-excluded).
+    #    Exclude rules are written BEFORE copying; any failure aborts (fail closed).
+    if validated_files:
+        try:
+            _write_excludes_strict(wt_dir, validated_files)
+        except OSError as exc:
+            raise ValueError(f"写入 Git 排除规则失败，已中止：{exc.strerror or type(exc).__name__}") from exc
     for rel_str in validated_files:
         parts = tuple(rel_str.split("/"))
         if _has_symlink_component(proj, parts, check_leaf=True):
@@ -441,15 +569,21 @@ def hydrate_worktree(proj: Path, wt_dir: Path, inherit_files: list[str] | None =
         excluded.append(rel_str)
         copied_files.append(rel_str)
 
-    _ensure_local_git_excludes(wt_dir, excluded)
-    wt_gd = _gitdir_of(wt_dir)
-    if wt_gd is not None and copied_files:
+    _ensure_local_git_excludes(wt_dir, [x for x in excluded if x in HYDRATE_SYMLINK_DIRS])
+    if copied_files:
+        wt_gd = _gitdir_of(wt_dir)
+        if wt_gd is None:
+            raise ValueError("无法定位隔离工作区的私有 Git 目录，已中止本地文件继承")
         try:
-            mf = wt_gd / INHERITED_MANIFEST
-            mf.write_text(json.dumps(copied_files, ensure_ascii=False), encoding="utf-8")
-            os.chmod(mf, 0o600)
-        except OSError:
-            pass
+            _write_inherited_manifest(wt_gd, copied_files)
+        except OSError as exc:
+            raise ValueError(f"写入私有继承清单失败，已中止：{exc.strerror or type(exc).__name__}") from exc
+        bad = [r for r in copied_files if _is_tracked(wt_dir, r) or not _is_ignored(wt_dir, r)]
+        if bad:
+            raise ValueError(f"复制后的文件未被 Git 排除规则保护，已中止：{', '.join(bad[:5])}")
+        problems = verify_protection(wt_dir)
+        if problems:
+            raise ValueError(f"本地继承文件保护校验失败，已中止：{'；'.join(problems[:5])}")
     return hydrated
 
 
@@ -677,9 +811,12 @@ def inspect_git(project_dir: str, worktree_dir: str = "", base_commit: str = "",
         numstat = namestat = raw_diff = ""
 
     # Also surface brand-new untracked files if working tree hasn't snapshotted them yet.
-    inherited_hidden = load_inherited_manifest(active)
-    if inherited_hidden:
-        _ensure_local_git_excludes(active, sorted(inherited_hidden))
+    # Never mutate info/exclude during read-only inspection so broken protection stays detectable and fails closed.
+    inherited_hidden = set(load_inherited_manifest(active))
+    try:
+        inherited_hidden.update(_read_manifest_strict(_common_dir(active) / PROTECTED_MANIFEST))
+    except ValueError:
+        pass
     untracked = run_git(active, "ls-files", "--others", "--exclude-standard", timeout=15).stdout.splitlines()
     files = [
         f for f in parse_numstat(numstat, namestat)
@@ -756,6 +893,8 @@ def merge_worktree_into_project(project_dir: Path | str, worktree_dir: Path | st
     wt_info = repo_info(wt)
     if not wt_info["is_git"] or not wt_info["managed"]:
         raise ValueError("隔离工作区状态异常")
+    assert_protected(wt, "合并")
+    assert_protected(proj, "合并")
 
     # Commit any uncommitted edits in the worktree first so nothing is left behind.
     inh_wt = load_inherited_manifest(wt)
@@ -792,6 +931,7 @@ def merge_worktree_into_project(project_dir: Path | str, worktree_dir: Path | st
 def create_pull_request(worktree_dir: Path | str, branch: str, title: str, body: str = "") -> dict:
     """Push the worktree branch to origin and open a GitHub PR via gh CLI."""
     wt = Path(worktree_dir).resolve()
+    assert_protected(wt, "提交 PR")
     gh = shutil.which("gh") or ("/opt/homebrew/bin/gh" if Path("/opt/homebrew/bin/gh").exists() else None)
     if not gh:
         raise ValueError("未找到 gh 命令，请先安装 GitHub CLI（brew install gh）")
@@ -836,8 +976,9 @@ def worktree_fingerprint(cwd: Path | str) -> str:
     p = Path(cwd)
     if not p.is_dir():
         return ""
-    idx_probe = run_git(p, "rev-parse", "--git-path", "index", timeout=10)
-    if idx_probe.returncode == 0 and idx_probe.stdout.strip():
+    prot_problems = verify_protection(p)
+    idx_probe = run_git(p, "rev-parse", "--git-path", "index", timeout=10) if not prot_problems else None
+    if idx_probe is not None and idx_probe.returncode == 0 and idx_probe.stdout.strip():
         real_idx = Path(idx_probe.stdout.strip())
         if not real_idx.is_absolute():
             real_idx = (p / real_idx).resolve()
@@ -862,6 +1003,12 @@ def worktree_fingerprint(cwd: Path | str) -> str:
             pass
     h = hashlib.sha256()
     skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"}
+    hidden = set(load_inherited_manifest(p))
+    try:
+        if _gitdir_of(p) is not None:
+            hidden.update(_read_manifest_strict(_common_dir(p) / PROTECTED_MANIFEST))
+    except ValueError:
+        pass
     for root_dir, dirs, files in os.walk(p):
         dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(root_dir) / d).is_symlink())
         for fn in sorted(files):
@@ -869,6 +1016,8 @@ def worktree_fingerprint(cwd: Path | str) -> str:
             if fp.is_symlink():
                 continue
             rel = fp.relative_to(p).as_posix()
+            if rel in hidden or is_local_env_file(fn):
+                continue
             try:
                 data = fp.read_bytes()
             except OSError:
