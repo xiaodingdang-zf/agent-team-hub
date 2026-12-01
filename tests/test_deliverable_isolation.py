@@ -157,6 +157,83 @@ class DeliverableIsolationTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 403, f"Expected 403 for {path} with {spoof_hdrs}, got {st}")
 
+        # Also verify static/index.html preview iframe strictly uses sandbox="allow-scripts" without allow-same-origin
+        index_html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("setAttribute('sandbox','allow-scripts')", index_html)
+        self.assertNotIn("allow-same-origin", index_html)
+
+        # Also verify on a paired Remote Companion port WITH a valid ath_session cookie:
+        # 1) /site/evil.html, /site/evil.svg, and /file?raw=1 still enforce opaque CSP sandbox without allow-same-origin
+        # 2) Any write attempt from sandboxed deliverable context (Origin: null / Sec-Fetch-Site: cross-site / no custom header)
+        #    cannot invoke EVEN allowlisted Scheme-1 endpoints (/cancel, /archive, /remote/logout)!
+        rem = self.hub.configure_remote({"enabled": True, "port": 0, "bind_mode": "loopback", "bind_host": "127.0.0.1"})
+        rport = rem["port"]
+        pair_code = rem["pair_code"]
+        rc = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+        rc.request(
+            "POST",
+            "/api/remote/pair",
+            body=json.dumps({"code": pair_code}).encode("utf-8"),
+            headers={
+                "Host": f"100.64.0.9:{rport}",
+                "Origin": f"http://100.64.0.9:{rport}",
+                "Content-Type": "application/json",
+                "X-ATH-Requested-With": "web",
+            },
+        )
+        r_resp = rc.getresponse()
+        self.assertEqual(r_resp.status, 200)
+        rem_cookie = (r_resp.getheader("Set-Cookie") or "").split(";", 1)[0]
+        r_resp.read()
+        rc.close()
+
+        for rpath, expect_no_script in (
+            (f"/api/tasks/{self.tid}/site/evil.html", False),
+            (f"/api/tasks/{self.tid}/site/evil.js", False),
+            (f"/api/tasks/{self.tid}/site/evil.svg", True),
+            (f"/api/tasks/{self.tid}/file?path=evil.svg&raw=1", True),
+        ):
+            rc = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+            rc.request("GET", rpath, headers={"Host": f"100.64.0.9:{rport}", "Cookie": rem_cookie})
+            rr = rc.getresponse()
+            self.assertEqual(rr.status, 200)
+            rcsp = rr.getheader("Content-Security-Policy") or ""
+            self.assertNotIn("allow-same-origin", rcsp)
+            self.assertIn("connect-src 'none'", rcsp)
+            if expect_no_script:
+                self.assertIn("script-src 'none'", rcsp)
+            rr.read()
+            rc.close()
+
+        for write_path in (
+            f"/api/tasks/{self.tid}/archive",
+            f"/api/tasks/{self.tid}/cancel",
+            "/api/remote/logout",
+            "/api/tasks",
+            "/api/settings",
+        ):
+            for atk_hdrs in (
+                {"Origin": "null", "X-ATH-Requested-With": "web"},
+                {"Origin": f"http://100.64.0.9:{rport}", "Sec-Fetch-Site": "cross-site", "X-ATH-Requested-With": "web"},
+                {"Origin": f"http://100.64.0.9:{rport}"},  # simple form/no custom header
+            ):
+                rc = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+                rc.request(
+                    "POST",
+                    write_path,
+                    body=b"{}",
+                    headers={
+                        "Host": f"100.64.0.9:{rport}",
+                        "Cookie": rem_cookie,
+                        "Content-Type": "application/json",
+                        **atk_hdrs,
+                    },
+                )
+                rr = rc.getresponse()
+                self.assertEqual(rr.status, 403, f"Expected 403 on remote {write_path} with {atk_hdrs}, got {rr.status}")
+                rr.read()
+                rc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

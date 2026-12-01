@@ -4949,7 +4949,7 @@ class Hub:
             self.db.execute("UPDATE messages SET status='queued',attempts=0,available_at=?,pid=NULL WHERE id=?", (time.time(), mid))
             self.db.execute("UPDATE tasks SET status='queued',finished_at=NULL,pending_mid=NULL,pending_kind=NULL WHERE id=?", (m["task_id"],))
 
-    def snapshot(self, task_id: str | None = None):
+    def snapshot(self, task_id: str | None = None, viewer_role: str = "local"):
         with self.lock:
             agents = [dict(x) for x in self.db.execute("SELECT * FROM agents ORDER BY name")]
             agents = [a for a in agents if a["name"] in self.adapters]
@@ -5033,6 +5033,7 @@ class Hub:
                     "live": live, "schedules": self.list_schedules(), "personas": dict(self.settings.get("personas") or {}),
                     "limits": {"max_discuss_agents": self._max_discuss_agents(), "max_task_agents": self._max_task_agents(), "max_rework": self._max_rework()},
                     "remote_active": self._remote_server is not None,
+                    "viewer_role": "remote" if viewer_role == "remote" else "local",
                     "owner_name": self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]}
 
     def close(self):
@@ -5331,7 +5332,7 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and (not origin.strip() or origin.strip().lower() == "null"):
             return False
         if not origin:
-            return True
+            return self._is_local()
         if self._is_local() and origin in (f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"):
             return True
         if not self._is_local() and self._remote_listener_active():
@@ -5339,6 +5340,34 @@ class Handler(BaseHTTPRequestHandler):
             parsed_o = urlparse(origin)
             return parsed_o.scheme in ("http", "https") and bool(host) and parsed_o.netloc == host
         return False
+
+    def _validate_remote_write(self, auth_kind: str, path: str) -> str | None:
+        """Distinct CSRF & request-header rules for Remote Cookie vs Bearer script writes."""
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs != "same-origin":
+            return "Cross-site fetch rejected"
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host") or ""
+        if auth_kind == "cookie":
+            if not origin or origin.strip().lower() == "null":
+                return "Cookie write requests require same-origin Origin header"
+            parsed_o = urlparse(origin)
+            if parsed_o.scheme not in ("http", "https") or not host or parsed_o.netloc != host:
+                return "Cookie write Origin mismatch"
+            if self.headers.get("X-ATH-Requested-With") != "web":
+                return "Cookie write requests require X-ATH-Requested-With: web"
+            return None
+        if auth_kind == "bearer":
+            if path == "/api/remote/logout":
+                return "Bearer script tokens do not hold a browser session to log out"
+            if origin is not None:
+                if not origin.strip() or origin.strip().lower() == "null":
+                    return "Invalid Origin on Bearer request"
+                parsed_o = urlparse(origin)
+                if parsed_o.scheme not in ("http", "https") or not host or parsed_o.netloc != host:
+                    return "Bearer request Origin mismatch"
+            return None
+        return "Unauthorized remote write"
 
     def _serve_sse(self):
         is_local_sse = self._is_local()
@@ -5421,7 +5450,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/events":
             return self._serve_sse()
         if parsed.path == "/api/state":
-            return self._send(200, self.hub.snapshot())
+            return self._send(200, self.hub.snapshot(viewer_role="local" if self._is_local() else "remote"))
         if parsed.path.startswith("/api/attachments/"):
             parts = parsed.path.split("/")
             if len(parts) != 5: return self._send(404, {"error": "Not found"})
@@ -5553,10 +5582,29 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/git"):
             tid = parsed.path.split("/")[3]
             ag = parse_qs(parsed.query).get("agent", [""])[0]
-            try: return self._send(200, self.hub.task_git(tid, ag))
-            except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
+            try:
+                gdata = self.hub.task_git(tid, ag)
+                if not self._is_local() and isinstance(gdata, dict):
+                    gdata = {
+                        **gdata,
+                        "can_merge": False,
+                        "can_force_merge": False,
+                        "can_pr": False,
+                        "can_rollback": False,
+                        "can_reverify": False,
+                        "remote_readonly": True,
+                    }
+                return self._send(200, gdata)
+            except ValueError as exc:
+                return self._send(400, {"error": str(exc)[:200]})
         if parsed.path.startswith("/api/tasks/"):
-            return self._send(200, self.hub.snapshot(parsed.path.rsplit("/", 1)[-1]))
+            return self._send(
+                200,
+                self.hub.snapshot(
+                    parsed.path.rsplit("/", 1)[-1],
+                    viewer_role="local" if self._is_local() else "remote",
+                ),
+            )
         self._send(404, {"error": "Not found"})
 
     def do_POST(self):
@@ -5603,12 +5651,20 @@ class Handler(BaseHTTPRequestHandler):
                     else None
                 )
                 return self._send(status_c, resp_b, extra_headers=extra)
-        if not self._host_ok(): return self._send(403, {"error": "Local host only"})
-        if not self._origin_ok():
-            return self._send(403, {"error": "Invalid origin"})
-        if not self._is_local():
+        if self._is_local():
+            if not self._origin_ok():
+                return self._send(403, {"error": "Invalid origin"})
+        else:
+            if not self._remote_listener_active():
+                return self._send(403, {"error": "Local host only"})
+            auth_kind, _ = self._remote_auth_kind(touch=True)
+            if not auth_kind:
+                return self._send(403, {"error": "Local host only"})
             if not self._remote_route_allowed("POST", parsed.path):
                 return self._send(403, {"error": REMOTE_DENY_MSG})
+            csrf_err = self._validate_remote_write(auth_kind, parsed.path)
+            if csrf_err:
+                return self._send(403, {"error": csrf_err})
             if parsed.path == "/api/remote/logout":
                 raw_sess = self._extract_session_cookie()
                 self.hub.logout_remote_session(raw_sess)

@@ -5,6 +5,9 @@ import io
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -646,7 +649,6 @@ class RemoteSecurityTests(unittest.TestCase):
             self.assertIn("?pair=", stdout_joined)
             self.assertNotIn("?token=", stdout_joined)
             self.assertNotIn("cli_bearer_test_secret_12345", stdout_joined)
-            # Extract loopback remote port from output URL and verify Bearer cannot POST /api/tasks (403)
             import re as _re
             m_url = _re.search(r"http://127\.0\.0\.1:(\d+)/\?pair=", stdout_joined)
             self.assertIsNotNone(m_url)
@@ -676,6 +678,376 @@ class RemoteSecurityTests(unittest.TestCase):
                 cli_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 cli_proc.kill()
+            if cli_proc.stdout:
+                cli_proc.stdout.close()
+            if cli_proc.stderr:
+                cli_proc.stderr.close()
+
+    def test_checkpoint_e_cookie_csrf_bearer_rules_webclip_repair_and_bilingual_ui(self):
+        chat_tid = self.hub.create_task("CSRF Test Chat", "Topic", ["codex"], "discuss", rounds=1)
+        m_chat = self.hub.db.execute("SELECT id FROM messages WHERE task_id=?", (chat_tid,)).fetchone()["id"]
+        self.hub._execute(m_chat)
+
+        st, _, raw = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": 0, "bind_mode": "loopback", "bind_host": "127.0.0.1"}),
+        )
+        self.assertEqual(st, 200)
+        rem = json.loads(raw)
+        rport = rem["port"]
+        ticket = rem["selected_url"].split("?pair=", 1)[1]
+
+        # 1. Pairing endpoint rules: rejects missing Origin, Origin=null, mismatched Origin, or missing X-ATH-Requested-With
+        for bad_pair_hdrs in (
+            {"Host": f"100.64.0.9:{rport}", "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+            {"Host": f"100.64.0.9:{rport}", "Origin": "null", "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+            {"Host": f"100.64.0.9:{rport}", "Origin": f"http://127.0.0.1:{rport}", "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+            {"Host": f"100.64.0.9:{rport}", "Origin": f"http://100.64.0.9:{rport}", "Content-Type": "application/json"},
+            {"Host": f"100.64.0.9:{rport}", "Origin": f"http://100.64.0.9:{rport}", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+        ):
+            sc_bp, _, _ = self._http(rport, "POST", "/api/remote/pair", headers=bad_pair_hdrs, body=json.dumps({"ticket": ticket}))
+            self.assertEqual(sc_bp, 403, f"Expected 403 on /api/remote/pair with {bad_pair_hdrs}, got {sc_bp}")
+
+        # 2. Safari QR flow: ticket wasn't burned by rejected CSRF attempts above; valid pair succeeds
+        sc_saf, hdr_saf, _ = self._http(
+            rport,
+            "POST",
+            "/api/remote/pair",
+            headers={
+                "Host": f"100.64.0.9:{rport}",
+                "Origin": f"http://100.64.0.9:{rport}",
+                "Content-Type": "application/json",
+                "X-ATH-Requested-With": "web",
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) Version/18.2 Mobile/15E148 Safari/604.1",
+            },
+            body=json.dumps({"ticket": ticket}),
+        )
+        self.assertEqual(sc_saf, 200)
+        ck_safari = hdr_saf["set-cookie"].split(";", 1)[0]
+
+        # 3. iOS Home Screen Web Clip flow: isolated empty cookie jar hits GET / -> gets pairing page -> refreshes 8-char code on Mac -> pairs Web Clip independently!
+        sc_wc_get, _, wc_html = self._http(rport, "GET", "/", headers={"Host": f"100.64.0.9:{rport}"})
+        self.assertEqual(sc_wc_get, 200)
+        self.assertIn("codeInput", wc_html)
+        _, _, raw_ref = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": rport, "bind_mode": "loopback", "bind_host": "127.0.0.1", "refresh_pair": True}),
+        )
+        fresh_code = json.loads(raw_ref)["pair_code"]
+        sc_wc_pair, hdr_wc, _ = self._http(
+            rport,
+            "POST",
+            "/api/remote/pair",
+            headers={
+                "Host": f"100.64.0.9:{rport}",
+                "Origin": f"http://100.64.0.9:{rport}",
+                "Content-Type": "application/json",
+                "X-ATH-Requested-With": "web",
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) Mobile/15E148",
+            },
+            body=json.dumps({"code": fresh_code.lower().replace("-", " ")}),
+        )
+        self.assertEqual(sc_wc_pair, 200)
+        ck_webclip = hdr_wc["set-cookie"].split(";", 1)[0]
+        self.assertNotEqual(ck_safari, ck_webclip)
+        # Both Safari and Web Clip sessions work simultaneously and see viewer_role == 'remote'
+        for ck in (ck_safari, ck_webclip):
+            sc_st, _, body_st = self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": ck})
+            self.assertEqual(sc_st, 200)
+            self.assertEqual(json.loads(body_st)["viewer_role"], "remote")
+        # Local admin sees viewer_role == 'local'
+        self.assertEqual(json.loads(self._http(self.lport, "GET", "/api/state")[2])["viewer_role"], "local")
+
+        # 4. Cookie write CSRF rules on an ALLOWED Scheme 1 endpoint (/pin):
+        #    MUST reject missing Origin, Origin=http://127.0.0.1:<rport> on non-127 Host, Origin=evil, missing X-ATH-Requested-With, or cross-site Sec-Fetch-Site!
+        for bad_ck_hdrs in (
+            {"Host": f"100.64.0.9:{rport}", "Cookie": ck_safari, "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+            {"Host": f"100.64.0.9:{rport}", "Cookie": ck_safari, "Origin": f"http://127.0.0.1:{rport}", "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+            {"Host": f"100.64.0.9:{rport}", "Cookie": ck_safari, "Origin": "http://evil.example", "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+            {"Host": f"100.64.0.9:{rport}", "Cookie": ck_safari, "Origin": f"http://100.64.0.9:{rport}", "Content-Type": "application/json"},
+            {"Host": f"100.64.0.9:{rport}", "Cookie": ck_safari, "Origin": f"http://100.64.0.9:{rport}", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-ATH-Requested-With": "web"},
+        ):
+            sc_csrf, _, _ = self._http(rport, "POST", f"/api/messages/{m_chat}/pin", headers=bad_ck_hdrs, body="{}")
+            self.assertEqual(sc_csrf, 403, f"Expected 403 for Cookie POST with {bad_ck_hdrs}, got {sc_csrf}")
+
+        # 5. Bearer script rules: allowed without Origin for headless CLI on Scheme 1 allowlisted routes,
+        #    rejected on /api/remote/logout and rejected if browser sends mismatched/null Origin!
+        b_tok = "headless_script_bearer_9876543210"
+        self.hub._remote_server.RequestHandlerClass.remote_bearer_hash = (
+            __import__("hashlib").sha256(b_tok.encode("utf-8")).hexdigest()
+        )
+        sc_b_ok, _, _ = self._http(
+            rport,
+            "POST",
+            f"/api/messages/{m_chat}/pin",
+            headers={"Host": f"100.64.0.9:{rport}", "Authorization": f"Bearer {b_tok}", "Content-Type": "application/json"},
+            body="{}",
+        )
+        self.assertEqual(sc_b_ok, 200)
+        sc_b_null, _, _ = self._http(
+            rport,
+            "POST",
+            f"/api/messages/{m_chat}/pin",
+            headers={"Host": f"100.64.0.9:{rport}", "Authorization": f"Bearer {b_tok}", "Origin": "null", "Content-Type": "application/json"},
+            body="{}",
+        )
+        self.assertEqual(sc_b_null, 403)
+        sc_b_lo, _, _ = self._http(
+            rport,
+            "POST",
+            "/api/remote/logout",
+            headers={"Host": f"100.64.0.9:{rport}", "Authorization": f"Bearer {b_tok}", "Content-Type": "application/json"},
+            body="{}",
+        )
+        self.assertEqual(sc_b_lo, 403)
+
+        # 6. Verify bilingual (ZH & EN) UI copy in static/index.html and pairing HTML (plain HTTP risk, Web Clip, Read-Only mode)
+        index_src = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("开启独立安全端口", index_src)
+        for must_have in (
+            "Plain LAN Wi-Fi HTTP Risk",
+            "unencrypted cleartext HTTP",
+            "Safari vs iOS Home Screen Web Clip",
+            "普通局域网明文 HTTP 风险说明",
+            "远程只读伴侣模式",
+            "Remote Read-Only Companion",
+            "X-ATH-Requested-With",
+        ):
+            self.assertIn(must_have, index_src)
+        self.assertIn("iOS Home Screen Web Clips use a separate cookie store from Safari", wc_html)
+        self.assertIn("Plain LAN HTTP is unencrypted", wc_html)
+
+        # 7. Arena indirect merge side-effect check: remote Cookie & Bearer CANNOT trigger _arena_step merge!
+        ad_b = Adapter("claude", [sys.executable, FAKE], timeout=5)
+        ad_b.run = lambda *a, **kw: Result("done", "推荐方案：codex\n理由：ok", "", 0.01)
+        self.hub.adapters["claude"] = ad_b
+        self.hub.db.execute("INSERT OR REPLACE INTO agents(name,status,detail,checked_at) VALUES('claude','available','ok','2026-01-01T00:00:00Z')")
+        arena_tid = self.hub.create_task(
+            "Arena Merge Guard Check",
+            "Implement feature",
+            ["codex", "claude"],
+            "arena",
+            leader="claude",
+            project_dir=str(self.proj),
+            use_worktree=True,
+        )
+        while True:
+            q_row = self.hub.db.execute("SELECT id FROM messages WHERE task_id=? AND status='queued' ORDER BY rowid LIMIT 1", (arena_tid,)).fetchone()
+            if not q_row:
+                break
+            self.hub._execute(q_row["id"])
+        t_arena = self.hub.db.execute("SELECT status, pending_kind, merge_status FROM tasks WHERE id=?", (arena_tid,)).fetchone()
+        self.assertEqual(t_arena["status"], "waiting_user")
+        self.assertEqual(t_arena["pending_kind"], "arena")
+        for arena_act in (
+            {"action": "recommend"},
+            {"action": "approve"},
+            {"action": "answer", "content": "codex", "agent": "codex"},
+            {"action": "redo", "agent": "codex"},
+            {"action": "reverify"},
+            {"action": "force_pass", "agent": "codex", "content": "override"},
+        ):
+            for auth_h in (
+                {"Cookie": ck_safari, "Origin": f"http://100.64.0.9:{rport}", "X-ATH-Requested-With": "web"},
+                {"Authorization": f"Bearer {b_tok}"},
+            ):
+                sc_ar, _, _ = self._http(
+                    rport,
+                    "POST",
+                    f"/api/tasks/{arena_tid}/step",
+                    headers={"Host": f"100.64.0.9:{rport}", "Content-Type": "application/json", **auth_h},
+                    body=json.dumps(arena_act),
+                )
+                self.assertEqual(sc_ar, 403)
+        self.assertEqual(self.hub.db.execute("SELECT merge_status FROM tasks WHERE id=?", (arena_tid,)).fetchone()["merge_status"], "")
+
+        # 8. Execute real frontend JS syntax check (node --check) + bilingual Remote Read-Only DOM rendering check
+        node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
+        if not Path(node_bin).exists():
+            matches = sorted(Path.home().glob(".nvm/versions/node/*/bin/node"))
+            if matches:
+                node_bin = str(matches[-1])
+        self.assertTrue(Path(node_bin).exists(), "node binary required for frontend JS verification")
+
+        main_js = re.findall(r"<script>(.*)</script>", index_src, re.S)[-1]
+        pair_js = re.findall(r"<script>(.*)</script>", wc_html, re.S)[-1]
+        js_main_f = self.base / "index_script.js"
+        js_pair_f = self.base / "pair_script.js"
+        js_main_f.write_text(main_js, encoding="utf-8")
+        js_pair_f.write_text(pair_js, encoding="utf-8")
+        subprocess.run([node_bin, "--check", str(js_main_f)], check=True, timeout=10)
+        subprocess.run([node_bin, "--check", str(js_pair_f)], check=True, timeout=10)
+
+        dom_harness = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+function sliceFn(name) {
+  const s1 = src.indexOf('function ' + name + '(');
+  const s2 = src.indexOf('async function ' + name + '(');
+  const pos = s2 >= 0 && (s1 < 0 || s2 < s1) ? s2 : s1;
+  if (pos < 0) throw new Error('Missing fn ' + name);
+  let depth = 0, i = src.indexOf('{', pos), inStr = '', esc = false;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === "'" || ch === '"' || ch === '`') { inStr = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return src.slice(pos, i + 1); }
+  }
+  throw new Error('Unclosed ' + name);
+}
+function mkEl(tag='div', text='', cls='') {
+  return {
+    tag, textContent: String(text || ''), innerHTML: '', className: cls || '', hidden: false, disabled: false, value: '',
+    style: {}, dataset: {}, children: [], options: [],
+    setAttribute() {}, addEventListener() {}, scrollIntoView() {}, focus() {},
+    classList: { toggle() {}, add() {}, remove() {} },
+    append(...xs) { for (const x of xs) if (x != null) this.children.push(typeof x === 'string' ? mkEl('#text', x) : x); },
+    replaceChildren(...xs) { this.children = []; this.options = xs; this.append(...xs); },
+    querySelector(sel) {
+      if (sel === '[data-mp="create"]') return els.__mCreate || (els.__mCreate = mkEl('button'));
+      if (sel === '[data-mp="stream"] span') return els.__mStream || (els.__mStream = mkEl('span'));
+      return null;
+    },
+    querySelectorAll() { return []; },
+    countTag(t) { return (this.tag === t ? 1 : 0) + this.children.reduce((n, c) => n + (c.countTag ? c.countTag(t) : 0), 0); },
+    fullText() { return [this.textContent, this.innerHTML, ...this.children.map(c => c.fullText ? c.fullText() : '')].filter(Boolean).join(' '); }
+  };
+}
+function Option(t, v) { const o = mkEl('option', t); o.value = v; return o; }
+const DOMParser = class { parseFromString() { return { querySelector: () => null }; } };
+const els = {};
+const $ = id => (els[id] || (els[id] = mkEl('div')));
+const document = { title: '', createElement: t => mkEl(t), createTextNode: t => mkEl('#text', t), importNode: x => x };
+const node = (tag, text, cls) => mkEl(tag, text, cls);
+const badge = st => mkEl('span', st, 'status-pill');
+const dn = x => x;
+const esc = s => String(s || '');
+const arenaOf = t => JSON.parse(t.arena_meta || '{}');
+const ARENA_UNFINISHED_STATES = ['failed','cancelled','timeout','needs_login','running','queued'];
+const planOf = t => (JSON.parse(t.plan || '{}').subtasks || []);
+const movePill = () => {};
+const openFilesDialog = () => {};
+const openGitReview = () => {};
+const openDirPicker = () => {};
+const mountInheritPicker = () => ({ getSelected: () => [], setSelected() {}, reset() {}, sync() {}, render() {}, notify() {} });
+let curLang = 'zh', state = null, launchpadEl = null, stepPanelEl = null, deskNotifyOn = false, firstLoadDone = false;
+const seenTaskSig = new Map();
+let curPreview = { kind: 'html', path: 'evil.html' }, previewShowRaw = false, designInspectOn = true, designPicks = [{ selector: 'div' }];
+let lastRemoteStatus = null;
+
+eval([
+  sliceFn('isRemoteViewer'),
+  sliceFn('remoteReadonlyNotice'),
+  sliceFn('steerBtnAndBox'),
+  sliceFn('isGitGateVerifiedPass'),
+  sliceFn('isTaskGateVerifiedPass'),
+  sliceFn('taskHasUnpassedGate'),
+  sliceFn('arenaStateSummary'),
+  sliceFn('arenaDecisionPanel'),
+  sliceFn('launchpadPanel'),
+  sliceFn('stepPanel'),
+  sliceFn('syncCompose'),
+  sliceFn('syncDesignTray'),
+  sliceFn('updateTabAlerts'),
+  sliceFn('syncRemoteDialogLang'),
+  sliceFn('renderRemoteStatus'),
+].join('\n'));
+
+const sampleArena = {
+  id: 'a1', mode: 'arena', status: 'waiting_user', pending_mid: 'm1', pending_kind: 'arena',
+  project_dir: '/tmp/p', worktree_dir: '/tmp/wt', verify_cmd: 'pytest',
+  arena_meta: JSON.stringify({ contenders: ['codex'], recommended: 'codex', slots: { codex: { status: 'done', verify: { ran: true, passed: true } } } }),
+  arena_gates: { codex: { configured: true, passed: true, stale: false } },
+  arena_exec_ok: { codex: true }
+};
+const sampleDone = {
+  id: 'd1', mode: 'pipeline', status: 'done', project_dir: '/tmp/p', worktree_dir: '/tmp/wt', verify_cmd: 'pytest',
+  verify_gate: { configured: true, passed: true, failed: false, stale: false }
+};
+const samplePipeWait = {
+  id: 'p1', mode: 'pipeline', status: 'waiting_user', pending_mid: 'mp1', pending_kind: 'review', agents: '["codex","claude"]'
+};
+
+const report = {};
+for (const lang of ['zh', 'en']) {
+  curLang = lang;
+  state = { viewer_role: 'remote', schedules: [{ enabled: true }], tasks: [samplePipeWait], remote_active: true };
+  launchpadEl = null; stepPanelEl = null;
+  updateTabAlerts();
+  syncCompose(samplePipeWait);
+  syncDesignTray();
+  const ap = arenaDecisionPanel(sampleArena, { messages: [] });
+  stepPanelEl = null;
+  const sp = stepPanel(samplePipeWait, { messages: [{ id: 'mp1', to_agent: 'codex', step_index: 0, output: 'ok' }] });
+  const lp = launchpadPanel(sampleDone, { messages: [] });
+  const [sBtn] = steerBtnAndBox({ id: 'mr', status: 'running', to_agent: 'codex' }, true);
+  syncRemoteDialogLang();
+  renderRemoteStatus({
+    enabled: true, port: 8788, bind_mode: 'lan', bind_host: '192.168.1.2', bound_host: '192.168.1.2',
+    transport_encrypted: false, interfaces: [{ mode: 'lan', host: '192.168.1.2', label: 'LAN', label_en: 'LAN EN' }],
+    pair_code: 'ABCD-EFGH', pair_ttl: 299, selected_url: 'http://192.168.1.2:8788/?pair=xyz', qr_svg: '<svg></svg>', sessions: []
+  });
+  report[lang] = {
+    openCreateHidden: $('openCreateBtn').hidden,
+    openChatCreateHidden: $('openChatCreateBtn').hidden,
+    settingsHidden: $('settingsOpen').hidden,
+    remoteOpenHidden: $('remoteOpenBtn').hidden,
+    schedHidden: $('schedOpenBtn').hidden,
+    mobileCreateHidden: $('__mCreate').hidden,
+    modeBadgeHidden: $('remoteModeBadge').hidden,
+    modeBadgeText: $('remoteModeBadge').textContent,
+    logoutHidden: $('remoteLogoutBtn').hidden,
+    logoutText: $('remoteLogoutBtn').textContent,
+    composeHidden: $('taskCompose').hidden,
+    designInspectHidden: $('designInspectBtn').hidden,
+    steerIsNull: sBtn === null,
+    arenaBtnCount: ap.countTag('button'),
+    arenaText: ap.fullText(),
+    stepBtnCount: sp.countTag('button'),
+    stepText: sp.fullText(),
+    lpBtnCount: lp.countTag('button'), // only Deliverables + View Diff (2 read-only buttons, 0 merge/launch)
+    lpText: lp.fullText(),
+    lanBanner: $('remoteTransportBanner').textContent,
+  };
+}
+console.log(JSON.stringify(report));
+"""
+        harness_f = self.base / "dom_harness.js"
+        harness_f.write_text(dom_harness, encoding="utf-8")
+        res_h = subprocess.run([node_bin, str(harness_f), str(js_main_f)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res_h.returncode, 0, f"DOM harness failed:\n{res_h.stderr}")
+        ui_rep = json.loads(res_h.stdout)
+        for lang, expected_badge, expected_ro in (
+            ("zh", "🔒 只读伴侣", "远程只读伴侣模式"),
+            ("en", "🔒 Read-Only", "Remote Read-Only Companion"),
+        ):
+            r = ui_rep[lang]
+            self.assertTrue(r["openCreateHidden"])
+            self.assertTrue(r["openChatCreateHidden"])
+            self.assertTrue(r["settingsHidden"])
+            self.assertTrue(r["remoteOpenHidden"])
+            self.assertTrue(r["schedHidden"])
+            self.assertTrue(r["mobileCreateHidden"])
+            self.assertFalse(r["modeBadgeHidden"])
+            self.assertEqual(r["modeBadgeText"], expected_badge)
+            self.assertFalse(r["logoutHidden"])
+            self.assertTrue(r["composeHidden"])
+            self.assertTrue(r["designInspectHidden"])
+            self.assertTrue(r["steerIsNull"])
+            self.assertEqual(r["arenaBtnCount"], 0)
+            self.assertIn(expected_ro, r["arenaText"])
+            self.assertEqual(r["stepBtnCount"], 0)
+            self.assertIn(expected_ro, r["stepText"])
+            self.assertEqual(r["lpBtnCount"], 2)  # Only Deliverables & View Diff!
+            self.assertIn(expected_ro, r["lpText"])
+            self.assertIn("HTTP", r["lanBanner"])
 
 
 if __name__ == "__main__":
