@@ -353,6 +353,9 @@ class Hub:
         self._remote_server: ThreadingHTTPServer | None = None
         self._remote_port_bound: int = 0
         self._remote_token_mem: str = ""
+        self._pair_state: dict | None = None
+        self._pair_rate: dict[str, list[float]] = {}
+        self._remote_session_hashes: set[str] = set()
         self.db = sqlite3.connect(self.root / "hub.sqlite3", check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -4302,25 +4305,107 @@ class Hub:
             task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return extras.resolve_safe_file(wdir, rel_path, blocked_paths=self._blocked_preview_paths(task, wdir))
 
-    def _current_remote_token(self, rotate: bool = False) -> str:
-        if self._is_prod:
-            return settings_mod.ensure_remote_token(rotate=rotate)
-        if rotate or not self._remote_token_mem:
-            self._remote_token_mem = secrets.token_urlsafe(24)
-        return self._remote_token_mem
+    def _ensure_pairing_credential(self, refresh: bool = False) -> dict:
+        with self.lock:
+            now_ts = time.time()
+            st = self._pair_state
+            if (
+                not refresh
+                and st is not None
+                and now_ts < st["expires_at"]
+                and st["attempts"] < PAIR_MAX_ATTEMPTS
+            ):
+                return dict(st)
+            ticket = secrets.token_urlsafe(24)
+            raw_code = "".join(secrets.choice(PAIR_CODE_ALPHABET) for _ in range(8))
+            code_display = f"{raw_code[:4]}-{raw_code[4:]}"
+            st = {
+                "ticket": ticket,
+                "ticket_sha256": hashlib.sha256(ticket.encode("utf-8")).hexdigest(),
+                "code_display": code_display,
+                "code_sha256": hashlib.sha256(raw_code.encode("utf-8")).hexdigest(),
+                "created_at": now_ts,
+                "expires_at": now_ts + PAIR_TTL_SEC,
+                "attempts": 0,
+            }
+            self._pair_state = st
+            return dict(st)
+
+    def _issue_remote_session(self, user_agent: str = "") -> str:
+        raw_sess = secrets.token_urlsafe(32)
+        sess_hash = hashlib.sha256(raw_sess.encode("utf-8")).hexdigest()
+        with self.lock:
+            self._remote_session_hashes.add(sess_hash)
+        return raw_sess
+
+    def _valid_remote_session(self, raw_sess: str) -> str | None:
+        if not raw_sess or len(raw_sess) < 20:
+            return None
+        sess_hash = hashlib.sha256(raw_sess.encode("utf-8")).hexdigest()
+        with self.lock:
+            for h in self._remote_session_hashes:
+                if hmac.compare_digest(h, sess_hash):
+                    return sess_hash
+        return None
+
+    def redeem_pairing_credential(self, ticket: str, code: str, client_ip: str, user_agent: str = "") -> tuple[int, dict, str]:
+        now_m = time.monotonic()
+        now_ts = time.time()
+        ip_key = str(client_ip or "unknown")
+        with self.lock:
+            for k in (ip_key, "__global__"):
+                hits = [t for t in self._pair_rate.get(k, []) if now_m - t < PAIR_RATE_WINDOW_SEC]
+                self._pair_rate[k] = hits
+            if (
+                len(self._pair_rate[ip_key]) >= PAIR_RATE_BURST
+                or len(self._pair_rate["__global__"]) >= PAIR_RATE_BURST * 2
+            ):
+                return 429, {"error": "配对尝试过于频繁，请稍后再试 / Too many pairing attempts"}, ""
+            self._pair_rate[ip_key].append(now_m)
+            self._pair_rate["__global__"].append(now_m)
+
+            st = self._pair_state
+            if st is None or now_ts >= st["expires_at"]:
+                self._pair_state = None
+                return 403, {"error": "配对码不存在、已使用或已过期，请在本机刷新配对码 / Pairing credential expired or already used"}, ""
+
+            clean_ticket = str(ticket or "").strip()
+            norm_code = re.sub(r"[\s-]+", "", str(code or "")).upper()
+            matched = False
+            if clean_ticket:
+                th = hashlib.sha256(clean_ticket.encode("utf-8")).hexdigest()
+                matched = hmac.compare_digest(th, st["ticket_sha256"])
+            elif norm_code:
+                ch = hashlib.sha256(norm_code.encode("utf-8")).hexdigest()
+                matched = hmac.compare_digest(ch, st["code_sha256"])
+
+            if not matched:
+                st["attempts"] += 1
+                if st["attempts"] >= PAIR_MAX_ATTEMPTS:
+                    self._pair_state = None
+                    return 403, {"error": "错误次数已达上限，该配对码已作废，请在本机重新生成 / Pairing code invalidated after max failed attempts"}, ""
+                return 403, {"error": "配对凭证无效 / Invalid pairing credential"}, ""
+
+            # Single-use: burn immediately on successful redemption
+            self._pair_state = None
+            raw_sess = self._issue_remote_session(user_agent=user_agent)
+            return 200, {"ok": True}, raw_sess
 
     def _sync_remote_server(self, enabled: bool, port: int, rotate: bool = False) -> int:
         with self.lock:
             if not enabled:
+                self._pair_state = None
                 if self._remote_server is not None:
                     srv = self._remote_server
                     self._remote_server = None
                     self._remote_port_bound = 0
                     threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
                 return 0
-            tok = self._current_remote_token(rotate=rotate)
+            if rotate:
+                self._pair_state = None
+                self._remote_session_hashes.clear()
+            self._ensure_pairing_credential(refresh=rotate)
             if self._remote_server is not None and (port == 0 or self._remote_port_bound == port):
-                self._remote_server.RequestHandlerClass.remote_token = tok
                 return self._remote_port_bound
             if self._remote_server is not None:
                 old = self._remote_server
@@ -4328,9 +4413,9 @@ class Hub:
                 self._remote_port_bound = 0
                 old.shutdown()
                 old.server_close()
-            remote_cls = type("RemoteHandler", (Handler,), {"hub": self, "remote_token": tok, "_remote_listener": True})
+            remote_cls = type("RemoteHandler", (Handler,), {"hub": self, "remote_token": None, "_remote_listener": True})
             try:
-                srv = ThreadingHTTPServer(("0.0.0.0", port), remote_cls)
+                srv = ThreadingHTTPServer(("127.0.0.1" if os.environ.get("HUB_REMOTE_LOOPBACK") == "1" else "0.0.0.0", port), remote_cls)
             except OSError as exc:
                 raise ValueError(f"远程端口 {port} 已被占用或无法监听：{exc.strerror or exc}") from exc
             actual_port = srv.server_port
@@ -4339,26 +4424,30 @@ class Hub:
             threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, name="remote-companion", daemon=True).start()
             return actual_port
 
-    def remote_status(self, preferred_url: str = "") -> dict:
+    def remote_status(self, preferred_target: str = "", refresh_pair: bool = False) -> dict:
         enabled = self._remote_server is not None
         port = self._remote_port_bound or int(self.settings.get("remote_port") or 8788)
         ips = extras.detect_network_ips()
         urls: list[dict] = []
         if enabled:
-            tok = self._current_remote_token(rotate=False)
+            pair = self._ensure_pairing_credential(refresh=refresh_pair)
+            ticket = pair["ticket"]
+            pair_code = pair["code_display"]
+            ttl_left = max(0, int(round(pair["expires_at"] - time.time())))
             for ip in ips["tailscale"]:
-                urls.append({"kind": "tailscale", "label": f"Tailscale 异地直连 ({ip})", "url": f"http://{ip}:{port}/?token={tok}"})
+                urls.append({"kind": "tailscale", "host": ip, "label": f"Tailscale 异地直连 ({ip})", "url": f"http://{ip}:{port}/?pair={ticket}"})
             for ip in ips["lan"]:
-                urls.append({"kind": "lan", "label": f"局域网 Wi-Fi ({ip})", "url": f"http://{ip}:{port}/?token={tok}"})
+                urls.append({"kind": "lan", "host": ip, "label": f"局域网 Wi-Fi ({ip})", "url": f"http://{ip}:{port}/?pair={ticket}"})
             if not urls:
-                urls.append({"kind": "local", "label": f"本机测试 (127.0.0.1)", "url": f"http://127.0.0.1:{port}/?token={tok}"})
-            chosen = next((u["url"] for u in urls if u["url"] == preferred_url), urls[0]["url"])
+                urls.append({"kind": "local", "host": "127.0.0.1", "label": "本机测试 (127.0.0.1)", "url": f"http://127.0.0.1:{port}/?pair={ticket}"})
+            chosen_item = next((u for u in urls if preferred_target and preferred_target in (u["host"], u["kind"], u["url"])), urls[0])
+            chosen = chosen_item["url"]
             qr_svg = extras.render_qr_svg(chosen)
-            hint = tok[:4] + "…" + tok[-4:]
         else:
             chosen = ""
             qr_svg = ""
-            hint = ""
+            pair_code = ""
+            ttl_left = 0
         return {
             "enabled": enabled,
             "port": port,
@@ -4367,12 +4456,14 @@ class Hub:
             "urls": urls,
             "selected_url": chosen,
             "qr_svg": qr_svg,
-            "token_hint": hint,
+            "pair_code": pair_code,
+            "pair_ttl": ttl_left,
         }
 
     def configure_remote(self, data: dict) -> dict:
         enabled = bool(data.get("enabled"))
-        rotate = bool(data.get("rotate_token"))
+        rotate = bool(data.get("rotate_token") or data.get("revoke_all"))
+        refresh_pair = bool(data.get("refresh_pair"))
         raw_port = data.get("port", self.settings.get("remote_port") or 8788)
         try:
             port = int(raw_port)
@@ -4389,7 +4480,8 @@ class Hub:
         if self._is_prod:
             settings_mod.save(self.settings)
         self._emit_event("refresh", {})
-        return self.remote_status(str(data.get("selected_url") or ""))
+        target = str(data.get("target") or data.get("selected_url") or "")
+        return self.remote_status(target, refresh_pair=refresh_pair)
 
     def import_github(self, data: dict) -> dict:
         ref = str(data.get("ref") or "").strip()
@@ -4697,6 +4789,144 @@ class Hub:
         with self.lock: self.db.close()
 
 
+PAIR_TTL_SEC = 300
+PAIR_MAX_ATTEMPTS = 5
+PAIR_RATE_WINDOW_SEC = 10.0
+PAIR_RATE_BURST = 6
+PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+SESSION_COOKIE_NAME = "ath_session"
+SESSION_MAX_AGE = 7 * 24 * 3600
+PAIRING_PAGE_CSP = (
+    "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+)
+_LOG_QUERY_RE = re.compile(r"\?[^\s\"'<>]*")
+_LOG_ENC_QUERY_RE = re.compile(r"(?i)%3f[^\s\"'<>]*")
+
+
+def sanitize_log_line(text: str) -> str:
+    s = _LOG_ENC_QUERY_RE.sub("%3F[REDACTED]", str(text or ""))
+    return _LOG_QUERY_RE.sub("?[REDACTED]", s)
+
+
+def render_remote_pairing_html() -> bytes:
+    return """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Agent Team Hub · 远程伴侣配对 / Remote Pairing</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F4F6FA;color:#15171C;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:18px;box-sizing:border-box}
+  .card{width:100%;max-width:420px;background:#fff;border-radius:18px;padding:24px;box-shadow:0 12px 32px rgba(21,23,28,.08)}
+  .top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+  h1{font-size:18px;margin:0}
+  p{margin:6px 0;color:#525B6C;font-size:13px}
+  .warn{background:#FFF8E6;color:#7A4F01;border-radius:12px;padding:10px 12px;font-size:12px;margin:12px 0}
+  input{width:100%;box-sizing:border-box;height:44px;border:1px solid #D5DCE6;border-radius:12px;padding:0 14px;font:600 18px/1 monospace;letter-spacing:2px;text-transform:uppercase;text-align:center;margin:8px 0}
+  button{width:100%;height:42px;border:0;border-radius:12px;font:600 14px/1 inherit;cursor:pointer;margin-top:8px}
+  .pri{background:#1E55D6;color:#fff}
+  .sec{background:#EEF2F8;color:#273043}
+  .lang{width:auto;height:28px;padding:0 10px;margin:0;font-size:12px;background:#EEF2F8;color:#273043}
+  #msg{min-height:20px;color:#A82E2E;font-weight:500;margin-top:8px}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="top"><h1 id="tTitle">📱 远程伴侣安全配对</h1><button id="langBtn" class="lang" type="button">EN</button></div>
+  <p id="tDesc">一次性配对凭证不会在打开页面时自动消耗；点击下方按钮或输入本机弹窗显示的 8 位配对码完成绑定。</p>
+  <div id="tWarn" class="warn">提示：优先使用 Tailscale (100.x) 加密直连。若通过局域网明文 HTTP 连接，请确保处于受信任家庭/私有网络；iOS「添加到主屏幕」图标与 Safari Cookie 相互独立，在主屏幕首次打开时直接输入本机配对码即可绑定。</div>
+  <div id="qrBox" hidden>
+    <button id="pairTicketBtn" class="pri" type="button">✓ 确认配对此设备</button>
+    <button id="toggleCodeBtn" class="sec" type="button">改用 8 位配对码手动输入</button>
+  </div>
+  <div id="codeBox">
+    <input id="codeInput" maxlength="9" autocomplete="one-time-code" placeholder="XXXX-XXXX" aria-label="Pairing Code">
+    <button id="pairCodeBtn" class="pri" type="button">配对并进入只读伴侣</button>
+  </div>
+  <p id="msg" role="alert"></p>
+</main>
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const qrTicket = (qs.get('pair') || '').trim();
+  if (location.search) history.replaceState(null, '', '/');
+  let lang = localStorage.getItem('hub.lang') || 'zh';
+  const T = {
+    zh: {
+      title: '📱 远程伴侣安全配对',
+      desc: '一次性配对凭证不会在打开页面时自动消耗；点击下方按钮或输入本机弹窗显示的 8 位配对码完成绑定。',
+      warn: '提示：优先使用 Tailscale (100.x) 加密直连。若通过局域网明文 HTTP 连接，请确保处于受信任家庭/私有网络；iOS「添加到主屏幕」与 Safari 会话独立，在主屏幕打开后输入本机新刷新的 8 位配对码即可绑定。',
+      confirm: '✓ 确认配对此设备',
+      useCode: '改用 8 位配对码手动输入',
+      submitCode: '配对并进入远程伴侣',
+      empty: '请输入 8 位配对码',
+      busy: '正在验证配对凭证…',
+      langBtn: 'EN'
+    },
+    en: {
+      title: '📱 Remote Companion Pairing',
+      desc: 'One-time credentials are not consumed on page load. Tap Confirm below or enter the 8-character code shown on your computer.',
+      warn: 'Note: Tailscale (100.x) encrypts traffic with WireGuard. Plain LAN HTTP is unencrypted — use only on trusted private Wi-Fi. iOS Home Screen Web Clips use a separate cookie store from Safari; open from Home Screen and enter a fresh 8-char code to pair.',
+      confirm: '✓ Pair This Device',
+      useCode: 'Enter 8-Character Code Instead',
+      submitCode: 'Pair & Open Companion',
+      empty: 'Please enter the 8-character code',
+      busy: 'Verifying pairing credential…',
+      langBtn: '中文'
+    }
+  };
+  const $ = id => document.getElementById(id);
+  function syncLang() {
+    const d = T[lang] || T.zh;
+    document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+    $('tTitle').textContent = d.title;
+    $('tDesc').textContent = d.desc;
+    $('tWarn').textContent = d.warn;
+    $('pairTicketBtn').textContent = d.confirm;
+    $('toggleCodeBtn').textContent = d.useCode;
+    $('pairCodeBtn').textContent = d.submitCode;
+    $('langBtn').textContent = d.langBtn;
+  }
+  if (qrTicket) {
+    $('qrBox').hidden = false;
+    $('codeBox').hidden = true;
+  }
+  $('toggleCodeBtn').onclick = () => { $('codeBox').hidden = !$('codeBox').hidden; if (!$('codeBox').hidden) $('codeInput').focus(); };
+  $('langBtn').onclick = () => { lang = lang === 'zh' ? 'en' : 'zh'; localStorage.setItem('hub.lang', lang); syncLang(); };
+  async function redeem(payload) {
+    const d = T[lang] || T.zh;
+    $('msg').textContent = d.busy;
+    $('pairTicketBtn').disabled = $('pairCodeBtn').disabled = true;
+    try {
+      const r = await fetch('/api/remote/pair', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-ATH-Requested-With': 'web'},
+        body: JSON.stringify(payload)
+      });
+      const x = await r.json().catch(() => ({}));
+      if (!r.ok) throw Error(x.error || ('HTTP ' + r.status));
+      location.replace('/');
+    } catch (e) {
+      $('msg').textContent = e.message;
+      $('pairTicketBtn').disabled = $('pairCodeBtn').disabled = false;
+    }
+  }
+  $('pairTicketBtn').onclick = () => redeem({ticket: qrTicket});
+  $('pairCodeBtn').onclick = () => {
+    const v = $('codeInput').value.trim();
+    if (!v) { $('msg').textContent = (T[lang] || T.zh).empty; $('codeInput').focus(); return; }
+    redeem({code: v});
+  };
+  $('codeInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('pairCodeBtn').click(); } });
+  syncLang();
+})();
+</script>
+</body>
+</html>""".encode("utf-8")
+
+
 DELIVERABLE_HTML_CSP = (
     "sandbox allow-scripts; connect-src 'none'; form-action 'none'; "
     "object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
@@ -4732,28 +4962,41 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_port
         return self.client_address[0] in ("127.0.0.1", "::1") and host in (f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost")
 
+    def _remote_listener_active(self) -> bool:
+        if self._remote_listener:
+            return self.hub._remote_server is self.server or bool(self.remote_token)
+        return bool(self.remote_token)
+
+    def _query_has_forbidden_auth(self, parsed) -> str | None:
+        if not parsed.query:
+            return None
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        if "token" in qs:
+            return "URL ?token= 鉴权已停用，请重新扫码配对 / Legacy ?token= URLs are disabled"
+        if "pair" in qs and not (self.command == "GET" and parsed.path == "/"):
+            return "配对参数禁止用于业务接口 / ?pair= is not valid on API routes"
+        return None
+
     def _token_ok(self) -> bool:
-        tok = self.remote_token
-        if not tok:
-            return False
         auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), tok):
+        if self.remote_token and auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), self.remote_token):
             return True
         raw_cookie = self.headers.get("Cookie", "")
         if raw_cookie:
             jar = SimpleCookie()
             try:
                 jar.load(raw_cookie)
-                if "ath_token" in jar and hmac.compare_digest(jar["ath_token"].value, tok):
+                if SESSION_COOKIE_NAME in jar and self.hub._valid_remote_session(jar[SESSION_COOKIE_NAME].value):
                     return True
             except Exception:
                 pass
-        q_tok = parse_qs(urlparse(self.path).query).get("token", [""])[0]
-        return bool(q_tok and hmac.compare_digest(q_tok, tok))
+        return False
 
     def _host_ok(self):
         if self._is_local():
             return True
+        if not self._remote_listener_active():
+            return False
         return self._token_ok()
 
     def _origin_ok(self) -> bool:
@@ -4767,9 +5010,10 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if self._is_local() and origin in (f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"):
             return True
-        if self.remote_token and self._token_ok():
+        if not self._is_local() and self._remote_listener_active():
             host = self.headers.get("Host", "")
-            return urlparse(origin).netloc == host
+            parsed_o = urlparse(origin)
+            return parsed_o.scheme in ("http", "https") and bool(host) and parsed_o.netloc == host
         return False
 
     def _serve_sse(self):
@@ -4807,17 +5051,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
     def do_GET(self):
-        if not self._host_ok(): return self._send(403, {"error": "Local host only"})
         parsed = urlparse(self.path)
-        if parsed.path == "/" and self.remote_token:
-            q_tok = parse_qs(parsed.query).get("token", [""])[0]
-            if q_tok and hmac.compare_digest(q_tok, self.remote_token):
-                self.send_response(302)
-                self.send_header("Location", "/")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Set-Cookie", f"ath_token={self.remote_token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000")
-                self.end_headers()
-                return
+        if not self._is_local():
+            q_err = self._query_has_forbidden_auth(parsed)
+            if q_err:
+                return self._send(403, {"error": q_err})
+            if parsed.path == "/" and self._remote_listener_active() and not self._token_ok():
+                return self._send(
+                    200,
+                    render_remote_pairing_html(),
+                    "text/html",
+                    extra_headers={"Content-Security-Policy": PAIRING_PAGE_CSP},
+                )
+        if not self._host_ok(): return self._send(403, {"error": "Local host only"})
         if parsed.path == "/":
             return self._send(200, (ROOT / "static" / "index.html").read_bytes(), "text/html")
         if parsed.path == "/api/events":
@@ -4856,7 +5102,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/remote":
             if not self._is_local():
                 return self._send(403, {"error": "远程配对二维码与令牌仅限本机 127.0.0.1 查看"})
-            return self._send(200, self.hub.remote_status(parse_qs(parsed.query).get("url", [""])[0]))
+            qs_rem = parse_qs(parsed.query)
+            target = qs_rem.get("target", [""])[0] or qs_rem.get("url", [""])[0]
+            return self._send(200, self.hub.remote_status(target))
         if parsed.path == "/api/dirs":
             try: return self._send(200, self.hub.list_dirs(parse_qs(parsed.query).get("path", [""])[0]))
             except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
@@ -4960,10 +5208,52 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "Not found"})
 
     def do_POST(self):
+        parsed = urlparse(self.path)
+        if not self._is_local():
+            q_err = self._query_has_forbidden_auth(parsed)
+            if q_err:
+                return self._send(403, {"error": q_err})
+            if parsed.path == "/api/remote/pair" and self._remote_listener_active():
+                origin = self.headers.get("Origin") or ""
+                host = self.headers.get("Host") or ""
+                sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                parsed_o = urlparse(origin) if origin else None
+                if (
+                    not origin
+                    or origin.strip().lower() == "null"
+                    or (sfs and sfs != "same-origin")
+                    or not parsed_o
+                    or parsed_o.scheme not in ("http", "https")
+                    or parsed_o.netloc != host
+                    or self.headers.get("X-ATH-Requested-With") != "web"
+                ):
+                    return self._send(403, {"error": "Invalid pairing request origin or headers"})
+                if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                    return self._send(415, {"error": "JSON only"})
+                try:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if n < 2 or n > 4096:
+                        raise ValueError("Invalid body size")
+                    payload = json.loads(self.rfile.read(n))
+                    if not isinstance(payload, dict):
+                        raise ValueError("Invalid JSON payload")
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    return self._send(400, {"error": "Invalid pairing payload"})
+                status_c, resp_b, raw_sess = self.hub.redeem_pairing_credential(
+                    str(payload.get("ticket") or ""),
+                    str(payload.get("code") or ""),
+                    self.client_address[0],
+                    self.headers.get("User-Agent", ""),
+                )
+                extra = (
+                    {"Set-Cookie": f"{SESSION_COOKIE_NAME}={raw_sess}; HttpOnly; Path=/; SameSite=Strict; Max-Age={SESSION_MAX_AGE}"}
+                    if status_c == 200 and raw_sess
+                    else None
+                )
+                return self._send(status_c, resp_b, extra_headers=extra)
         if not self._host_ok(): return self._send(403, {"error": "Local host only"})
         if not self._origin_ok():
             return self._send(403, {"error": "Invalid origin"})
-        parsed = urlparse(self.path)
         if parsed.path == "/api/uploads":
             try:
                 n = int(self.headers.get("Content-Length", "0"))
@@ -5103,7 +5393,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if self.command == "GET" and urlparse(self.path).path in ("/api/state", "/api/events") and len(args) > 1 and args[1] == "200":
             return
-        logging.info("HTTP %s %s", self.address_string(), fmt % args)
+        logging.info("HTTP %s %s", self.address_string(), sanitize_log_line(fmt % args))
 
 
 def _lan_ip() -> str:

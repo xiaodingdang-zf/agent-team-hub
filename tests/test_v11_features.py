@@ -335,15 +335,42 @@ class V11FeaturesTests(unittest.TestCase):
                         self.assertEqual(resp.status, 200)
                         self.assertEqual(json.load(resp)["owner_name"], "多多")
 
-                    # ?token= sets HttpOnly cookie and 302 redirects cleanly
+                    # Legacy ?token= URL is rejected (403); GET /?pair= serves pairing page without consuming ticket; POST /api/remote/pair redeems once
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
                     conn.request("GET", "/?token=T3stRemoteToken_AbCdEf123456", headers={"Host": f"100.64.0.2:{port}"})
-                    r302 = conn.getresponse()
-                    self.assertEqual(r302.status, 302)
-                    cookie_hdr = r302.getheader("Set-Cookie") or ""
-                    self.assertIn("ath_token=T3stRemoteToken_AbCdEf123456", cookie_hdr)
+                    r_legacy = conn.getresponse()
+                    self.assertEqual(r_legacy.status, 403)
+                    r_legacy.read()
+                    conn.close()
+
+                    pair_info = hub._ensure_pairing_credential(refresh=True)
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    conn.request("GET", f"/?pair={pair_info['ticket']}", headers={"Host": f"100.64.0.2:{port}"})
+                    r_page = conn.getresponse()
+                    self.assertEqual(r_page.status, 200)
+                    self.assertIsNone(r_page.getheader("Set-Cookie"))
+                    r_page.read()
+                    conn.close()
+
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    conn.request(
+                        "POST",
+                        "/api/remote/pair",
+                        body=json.dumps({"ticket": pair_info["ticket"]}).encode("utf-8"),
+                        headers={
+                            "Host": f"100.64.0.2:{port}",
+                            "Origin": f"http://100.64.0.2:{port}",
+                            "Content-Type": "application/json",
+                            "X-ATH-Requested-With": "web",
+                        },
+                    )
+                    r_pair = conn.getresponse()
+                    self.assertEqual(r_pair.status, 200)
+                    cookie_hdr = r_pair.getheader("Set-Cookie") or ""
+                    self.assertIn("ath_session=", cookie_hdr)
                     self.assertIn("HttpOnly", cookie_hdr)
-                    r302.read()
+                    self.assertIn("SameSite=Strict", cookie_hdr)
+                    r_pair.read()
                     conn.close()
                 finally:
                     http_srv.shutdown()

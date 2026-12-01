@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import sys
@@ -1001,24 +1002,46 @@ class V13FeaturesTests(unittest.TestCase):
             self.assertEqual(trav_err.exception.code, 400)
             trav_err.exception.close()
 
-            # 3. Remote Companion Listener + QR SVG + Token Auth + Remote Settings Lockout
-            rem = local_req("/api/remote", {"enabled": True, "port": 0})
+            # 3. Remote Companion Listener + QR SVG + One-Time Pairing + Remote Settings Lockout
+            with mock.patch.dict(os.environ, {"HUB_REMOTE_LOOPBACK": "1"}):
+                rem = local_req("/api/remote", {"enabled": True, "port": 0})
             self.assertTrue(rem["enabled"])
             self.assertGreater(rem["port"], 0)
             self.assertTrue(rem["qr_svg"].startswith("<svg"))
             rport = rem["port"]
-            tok = urllib.parse.parse_qs(urllib.parse.urlparse(rem["selected_url"]).query)["token"][0]
+            pair_ticket = urllib.parse.parse_qs(urllib.parse.urlparse(rem["selected_url"]).query)["pair"][0]
 
-            # Unauthenticated request on remote port is rejected with 403
-            with self.assertRaises(urllib.error.HTTPError) as unauth_err:
-                urllib.request.urlopen(f"http://127.0.0.1:{rport}/api/state", timeout=5)
-            self.assertEqual(unauth_err.exception.code, 403)
-            unauth_err.exception.close()
+            # Unauthenticated request on remote port is rejected with 403 (even if ?pair= is appended!)
+            for bad_url in (f"http://127.0.0.1:{rport}/api/state", f"http://127.0.0.1:{rport}/api/state?pair={pair_ticket}"):
+                with self.assertRaises(urllib.error.HTTPError) as unauth_err:
+                    urllib.request.urlopen(bad_url, timeout=5)
+                self.assertEqual(unauth_err.exception.code, 403)
+                unauth_err.exception.close()
+
+            # Redeem one-time ticket via POST /api/remote/pair
+            pair_conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+            pair_conn.request(
+                "POST",
+                "/api/remote/pair",
+                body=json.dumps({"ticket": pair_ticket}).encode("utf-8"),
+                headers={
+                    "Host": f"127.0.0.1:{rport}",
+                    "Origin": f"http://127.0.0.1:{rport}",
+                    "Content-Type": "application/json",
+                    "X-ATH-Requested-With": "web",
+                },
+            )
+            pair_resp = pair_conn.getresponse()
+            self.assertEqual(pair_resp.status, 200)
+            sess_cookie = (pair_resp.getheader("Set-Cookie") or "").split(";", 1)[0]
+            pair_resp.read()
+            pair_conn.close()
+            self.assertTrue(sess_cookie.startswith("ath_session="))
 
             # Authenticated remote request can read state, but CANNOT read /api/remote or alter /api/settings!
             auth_req = urllib.request.Request(
                 f"http://127.0.0.1:{rport}/api/state",
-                headers={"Authorization": f"Bearer {tok}"},
+                headers={"Cookie": sess_cookie},
             )
             with urllib.request.urlopen(auth_req, timeout=5) as resp:
                 st_data = json.loads(resp.read().decode("utf-8"))
@@ -1028,7 +1051,10 @@ class V13FeaturesTests(unittest.TestCase):
                 req_locked = urllib.request.Request(
                     f"http://127.0.0.1:{rport}{locked_path}",
                     data=json.dumps(payload).encode("utf-8") if payload else None,
-                    headers={"Authorization": f"Bearer {tok}", **({"Content-Type": "application/json"} if payload else {})},
+                    headers={
+                        "Cookie": sess_cookie,
+                        **({"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{rport}", "X-ATH-Requested-With": "web"} if payload else {}),
+                    },
                     method="POST" if payload else "GET",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as lock_err:
@@ -1036,8 +1062,9 @@ class V13FeaturesTests(unittest.TestCase):
                 self.assertEqual(lock_err.exception.code, 403)
                 lock_err.exception.close()
 
-            # Rotating token immediately revokes the previous token
-            local_req("/api/remote", {"enabled": True, "port": rport, "rotate_token": True})
+            # Revoking/rotating sessions immediately revokes the previous session cookie
+            with mock.patch.dict(os.environ, {"HUB_REMOTE_LOOPBACK": "1"}):
+                local_req("/api/remote", {"enabled": True, "port": rport, "rotate_token": True})
             with self.assertRaises(urllib.error.HTTPError) as rot_err:
                 urllib.request.urlopen(auth_req, timeout=5)
             self.assertEqual(rot_err.exception.code, 403)
