@@ -4697,6 +4697,16 @@ class Hub:
         with self.lock: self.db.close()
 
 
+DELIVERABLE_HTML_CSP = (
+    "sandbox allow-scripts; connect-src 'none'; form-action 'none'; "
+    "object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+)
+DELIVERABLE_STATIC_CSP = (
+    "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+    "script-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
+)
+
+
 class Handler(BaseHTTPRequestHandler):
     hub: Hub
     remote_token: str | None = None
@@ -4709,6 +4719,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -4746,10 +4757,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._token_ok()
 
     def _origin_ok(self) -> bool:
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs != "same-origin":
+            return False
         origin = self.headers.get("Origin")
+        if origin is not None and (not origin.strip() or origin.strip().lower() == "null"):
+            return False
         if not origin:
             return True
-        if origin in (f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"):
+        if self._is_local() and origin in (f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"):
             return True
         if self.remote_token and self._token_ok():
             host = self.headers.get("Host", "")
@@ -4762,6 +4778,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-store")
         self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         with self.hub._event_cond:
             cursor = self.hub._event_seq
@@ -4797,6 +4814,7 @@ class Handler(BaseHTTPRequestHandler):
             if q_tok and hmac.compare_digest(q_tok, self.remote_token):
                 self.send_response(302)
                 self.send_header("Location", "/")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Set-Cookie", f"ath_token={self.remote_token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000")
                 self.end_headers()
                 return
@@ -4813,15 +4831,25 @@ class Handler(BaseHTTPRequestHandler):
                 path = self.hub.attachment_paths(parts[3], [parts[4]])[0]
                 if not self.hub.db.execute("SELECT 1 FROM tasks WHERE id=?", (parts[3],)).fetchone():
                     raise ValueError("No task")
-                ext = path.suffix[1:]
-                if ext in IMAGE_EXTS: return self._send(200, path.read_bytes(), IMAGE_TYPES["jpeg" if ext == "jpg" else ext])
+                ext = path.suffix[1:].lower()
+                if ext in IMAGE_EXTS:
+                    return self._send(
+                        200,
+                        path.read_bytes(),
+                        IMAGE_TYPES["jpeg" if ext == "jpg" else ext],
+                        extra_headers={"Content-Security-Policy": DELIVERABLE_STATIC_CSP},
+                    )
                 body = path.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", FILE_TYPES.get(ext, "application/octet-stream") + ("; charset=utf-8" if FILE_TYPES.get(ext, "").startswith("text/") else ""))
-                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(self.hub.display_name(path)))
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers(); self.wfile.write(body); return
+                att_mime = FILE_TYPES.get(ext, "application/octet-stream")
+                return self._send(
+                    200,
+                    body,
+                    att_mime,
+                    extra_headers={
+                        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(self.hub.display_name(path)),
+                        "Content-Security-Policy": DELIVERABLE_STATIC_CSP,
+                    },
+                )
             except ValueError: return self._send(404, {"error": "Attachment not found"})
         if parsed.path == "/api/settings":
             return self._send(200, self.hub.settings_view())
@@ -4857,7 +4885,9 @@ class Handler(BaseHTTPRequestHandler):
                     "json": "application/json", "svg": "image/svg+xml",
                 }
                 mime = site_mimes.get(ext) or IMAGE_TYPES.get("jpeg" if ext == "jpg" else ext) or FILE_TYPES.get(ext, "application/octet-stream")
-                headers = {"Content-Security-Policy": "frame-ancestors 'self'"}
+                headers = {
+                    "Content-Security-Policy": DELIVERABLE_STATIC_CSP if ext == "svg" else DELIVERABLE_HTML_CSP,
+                }
                 if ext in ("html", "htm"):
                     text = fp.read_text(encoding="utf-8", errors="replace")
                     if inspect:
@@ -4879,11 +4909,28 @@ class Handler(BaseHTTPRequestHandler):
             is_raw = qs.get("raw", [""])[0] == "1"
             is_dl = qs.get("download", [""])[0] == "1"
             try:
-                if is_raw or is_dl:
+                if is_dl:
+                    fp = self.hub.task_file_raw(tid, rel_p, ag)
+                    extra = {
+                        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(fp.name),
+                        "Content-Security-Policy": DELIVERABLE_STATIC_CSP,
+                    }
+                    return self._send(200, fp.read_bytes(), "application/octet-stream", extra_headers=extra)
+                if is_raw:
                     fp = self.hub.task_file_raw(tid, rel_p, ag)
                     ext = fp.suffix.lower().lstrip(".")
-                    mime = IMAGE_TYPES.get("jpeg" if ext == "jpg" else ext) or ("image/svg+xml" if ext == "svg" else FILE_TYPES.get(ext, "application/octet-stream"))
-                    extra = {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(fp.name)} if is_dl else None
+                    if ext in IMAGE_EXTS or ext == "jpeg":
+                        mime = IMAGE_TYPES["jpeg" if ext in ("jpg", "jpeg") else ext]
+                        extra = {"Content-Security-Policy": DELIVERABLE_STATIC_CSP}
+                    elif ext == "svg":
+                        mime = "image/svg+xml"
+                        extra = {"Content-Security-Policy": DELIVERABLE_STATIC_CSP}
+                    else:
+                        mime = "application/octet-stream"
+                        extra = {
+                            "Content-Disposition": "attachment; filename*=UTF-8''" + quote(fp.name),
+                            "Content-Security-Policy": DELIVERABLE_STATIC_CSP,
+                        }
                     return self._send(200, fp.read_bytes(), mime, extra_headers=extra)
                 return self._send(200, self.hub.task_file_preview(tid, rel_p, ag))
             except ValueError as exc:
@@ -4892,14 +4939,15 @@ class Handler(BaseHTTPRequestHandler):
             tid = parsed.path.split("/")[3]
             try:
                 fname, body = self.hub.export_markdown(tid)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/markdown; charset=utf-8")
-                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(fname))
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._send(
+                    200,
+                    body,
+                    "text/markdown",
+                    extra_headers={
+                        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(fname),
+                        "Content-Security-Policy": DELIVERABLE_STATIC_CSP,
+                    },
+                )
             except ValueError as exc:
                 return self._send(404, {"error": str(exc)[:200]})
         if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/git"):
