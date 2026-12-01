@@ -352,10 +352,10 @@ class Hub:
         self._notified_states: dict[str, str] = {}
         self._remote_server: ThreadingHTTPServer | None = None
         self._remote_port_bound: int = 0
-        self._remote_token_mem: str = ""
         self._pair_state: dict | None = None
         self._pair_rate: dict[str, list[float]] = {}
-        self._remote_session_hashes: set[str] = set()
+        self._remote_sessions: dict[str, dict] = settings_mod.load_remote_sessions(self._sessions_dir())
+        self._sessions_dirty_at: float = 0.0
         self.db = sqlite3.connect(self.root / "hub.sqlite3", check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -4305,6 +4305,45 @@ class Hub:
             task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return extras.resolve_safe_file(wdir, rel_path, blocked_paths=self._blocked_preview_paths(task, wdir))
 
+    def _sessions_dir(self) -> Path | None:
+        if self._is_prod or os.environ.get("AGENT_HUB_CONFIG"):
+            return None
+        return self.root / "config"
+
+    @staticmethod
+    def _describe_device_ua(ua: str) -> str:
+        s = str(ua or "")
+        os_tag = (
+            "iPhone" if "iPhone" in s else
+            "iPad" if "iPad" in s else
+            "Android" if "Android" in s else
+            "macOS" if ("Macintosh" in s or "Mac OS" in s) else
+            "Windows" if "Windows" in s else
+            "Linux" if "Linux" in s else
+            "Mobile/Web"
+        )
+        br_tag = (
+            "WebClip/Safari" if ("Mobile/" in s and "Safari" not in s and ("iPhone" in s or "iPad" in s)) else
+            "Chrome" if ("CriOS" in s or "Chrome/" in s) else
+            "Firefox" if ("FxiOS" in s or "Firefox/" in s) else
+            "Safari" if "Safari/" in s else
+            "Browser"
+        )
+        return f"{os_tag} · {br_tag}"[:60]
+
+    def _persist_remote_sessions(self) -> None:
+        settings_mod.save_remote_sessions(self._remote_sessions, self._sessions_dir())
+        self._sessions_dirty_at = time.monotonic()
+
+    def _prune_expired_sessions_locked(self, now_ts: float) -> bool:
+        expired = [
+            h for h, it in self._remote_sessions.items()
+            if now_ts >= it["expires_at"] or (now_ts - it["last_seen_at"]) >= SESSION_IDLE_MAX
+        ]
+        for h in expired:
+            self._remote_sessions.pop(h, None)
+        return bool(expired)
+
     def _ensure_pairing_credential(self, refresh: bool = False) -> dict:
         with self.lock:
             now_ts = time.time()
@@ -4334,19 +4373,113 @@ class Hub:
     def _issue_remote_session(self, user_agent: str = "") -> str:
         raw_sess = secrets.token_urlsafe(32)
         sess_hash = hashlib.sha256(raw_sess.encode("utf-8")).hexdigest()
+        now_ts = time.time()
         with self.lock:
-            self._remote_session_hashes.add(sess_hash)
+            self._prune_expired_sessions_locked(now_ts)
+            if len(self._remote_sessions) >= MAX_REMOTE_SESSIONS:
+                oldest = min(self._remote_sessions.values(), key=lambda x: x["last_seen_at"])["sha256"]
+                self._remote_sessions.pop(oldest, None)
+            self._remote_sessions[sess_hash] = {
+                "id": sess_hash[:12],
+                "sha256": sess_hash,
+                "created_at": now_ts,
+                "expires_at": now_ts + SESSION_MAX_AGE,
+                "last_seen_at": now_ts,
+                "label": self._describe_device_ua(user_agent),
+            }
+            self._persist_remote_sessions()
         return raw_sess
 
-    def _valid_remote_session(self, raw_sess: str) -> str | None:
+    def _valid_remote_session(self, raw_sess: str, touch: bool = True) -> str | None:
         if not raw_sess or len(raw_sess) < 20:
             return None
         sess_hash = hashlib.sha256(raw_sess.encode("utf-8")).hexdigest()
+        now_ts = time.time()
         with self.lock:
-            for h in self._remote_session_hashes:
+            pruned = self._prune_expired_sessions_locked(now_ts)
+            matched_key = None
+            for h in self._remote_sessions:
                 if hmac.compare_digest(h, sess_hash):
-                    return sess_hash
-        return None
+                    matched_key = h
+                    break
+            if matched_key is None:
+                if pruned:
+                    self._persist_remote_sessions()
+                return None
+            if touch:
+                self._remote_sessions[matched_key]["last_seen_at"] = now_ts
+                if pruned or (time.monotonic() - self._sessions_dirty_at) >= 60.0:
+                    self._persist_remote_sessions()
+            elif pruned:
+                self._persist_remote_sessions()
+            return matched_key
+
+    def _has_session_hash(self, sess_hash: str) -> bool:
+        if not sess_hash:
+            return False
+        now_ts = time.time()
+        with self.lock:
+            it = self._remote_sessions.get(sess_hash)
+            if not it:
+                return False
+            if now_ts >= it["expires_at"] or (now_ts - it["last_seen_at"]) >= SESSION_IDLE_MAX:
+                self._remote_sessions.pop(sess_hash, None)
+                self._persist_remote_sessions()
+                return False
+            return True
+
+    def logout_remote_session(self, raw_sess: str) -> bool:
+        if not raw_sess:
+            return False
+        sess_hash = hashlib.sha256(raw_sess.encode("utf-8")).hexdigest()
+        removed = False
+        with self.lock:
+            for h in list(self._remote_sessions):
+                if hmac.compare_digest(h, sess_hash):
+                    self._remote_sessions.pop(h, None)
+                    removed = True
+            if removed:
+                self._persist_remote_sessions()
+        return removed
+
+    def revoke_remote_session(self, public_id: str) -> bool:
+        clean_id = str(public_id or "").strip().lower()
+        if not clean_id:
+            return False
+        removed = False
+        with self.lock:
+            for h, it in list(self._remote_sessions.items()):
+                if it.get("id") == clean_id:
+                    self._remote_sessions.pop(h, None)
+                    removed = True
+            if removed:
+                self._persist_remote_sessions()
+        return removed
+
+    def revoke_all_remote_sessions(self) -> int:
+        with self.lock:
+            n = len(self._remote_sessions)
+            self._remote_sessions.clear()
+            self._pair_state = None
+            self._persist_remote_sessions()
+        return n
+
+    def list_remote_sessions_public(self) -> list[dict]:
+        now_ts = time.time()
+        with self.lock:
+            if self._prune_expired_sessions_locked(now_ts):
+                self._persist_remote_sessions()
+            rows = sorted(self._remote_sessions.values(), key=lambda x: x["last_seen_at"], reverse=True)
+            return [
+                {
+                    "id": r["id"],
+                    "label": r["label"],
+                    "created_at": datetime.fromtimestamp(r["created_at"], timezone.utc).isoformat(timespec="seconds"),
+                    "last_seen_at": datetime.fromtimestamp(r["last_seen_at"], timezone.utc).isoformat(timespec="seconds"),
+                    "expires_at": datetime.fromtimestamp(r["expires_at"], timezone.utc).isoformat(timespec="seconds"),
+                }
+                for r in rows
+            ]
 
     def redeem_pairing_credential(self, ticket: str, code: str, client_ip: str, user_agent: str = "") -> tuple[int, dict, str]:
         now_m = time.monotonic()
@@ -4402,8 +4535,7 @@ class Hub:
                     threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
                 return 0
             if rotate:
-                self._pair_state = None
-                self._remote_session_hashes.clear()
+                self.revoke_all_remote_sessions()
             self._ensure_pairing_credential(refresh=rotate)
             if self._remote_server is not None and (port == 0 or self._remote_port_bound == port):
                 return self._remote_port_bound
@@ -4413,7 +4545,7 @@ class Hub:
                 self._remote_port_bound = 0
                 old.shutdown()
                 old.server_close()
-            remote_cls = type("RemoteHandler", (Handler,), {"hub": self, "remote_token": None, "_remote_listener": True})
+            remote_cls = type("RemoteHandler", (Handler,), {"hub": self, "remote_token": None, "remote_bearer_hash": None, "_remote_listener": True})
             try:
                 srv = ThreadingHTTPServer(("127.0.0.1" if os.environ.get("HUB_REMOTE_LOOPBACK") == "1" else "0.0.0.0", port), remote_cls)
             except OSError as exc:
@@ -4458,10 +4590,17 @@ class Hub:
             "qr_svg": qr_svg,
             "pair_code": pair_code,
             "pair_ttl": ttl_left,
+            "sessions": self.list_remote_sessions_public(),
         }
 
     def configure_remote(self, data: dict) -> dict:
-        enabled = bool(data.get("enabled"))
+        target = str(data.get("target") or data.get("selected_url") or "")
+        if data.get("revoke_session"):
+            self.revoke_remote_session(str(data.get("revoke_session") or ""))
+            self._emit_event("refresh", {})
+            if "enabled" not in data:
+                return self.remote_status(target, refresh_pair=bool(data.get("refresh_pair")))
+        enabled = bool(data.get("enabled", self._remote_server is not None))
         rotate = bool(data.get("rotate_token") or data.get("revoke_all"))
         refresh_pair = bool(data.get("refresh_pair"))
         raw_port = data.get("port", self.settings.get("remote_port") or 8788)
@@ -4480,7 +4619,6 @@ class Hub:
         if self._is_prod:
             settings_mod.save(self.settings)
         self._emit_event("refresh", {})
-        target = str(data.get("target") or data.get("selected_url") or "")
         return self.remote_status(target, refresh_pair=refresh_pair)
 
     def import_github(self, data: dict) -> dict:
@@ -4796,6 +4934,17 @@ PAIR_RATE_BURST = 6
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 SESSION_COOKIE_NAME = "ath_session"
 SESSION_MAX_AGE = 7 * 24 * 3600
+SESSION_IDLE_MAX = 72 * 3600
+MAX_REMOTE_SESSIONS = 16
+_RE_REM_ATTACHMENT = re.compile(r"^/api/attachments/[0-9a-f]{32}/[^/]+$")
+_RE_REM_TASK_READ = re.compile(r"^/api/tasks/[0-9a-f]{32}(?:/(?:git|files|file|export))?$")
+_RE_REM_TASK_SITE = re.compile(r"^/api/tasks/[0-9a-f]{32}/site/.+$")
+_RE_REM_TASK_CTRL = re.compile(r"^/api/tasks/[0-9a-f]{32}/(?:cancel|end|archive)$")
+_RE_REM_MSG_PIN = re.compile(r"^/api/messages/[0-9a-f]{32}/pin$")
+REMOTE_DENY_MSG = (
+    "远程伴侣处于方案 1 最小权限模式：仅开放实时监看、只读审阅导出、取消/结束、归档/置顶与登出；"
+    "可能触发本机工具、命令或 Git 写入的操作请回本机 127.0.0.1 执行"
+)
 PAIRING_PAGE_CSP = (
     "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
     "connect-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -4940,6 +5089,7 @@ DELIVERABLE_STATIC_CSP = (
 class Handler(BaseHTTPRequestHandler):
     hub: Hub
     remote_token: str | None = None
+    remote_bearer_hash: str | None = None
     _remote_listener: bool = False
 
     def _send(self, code, data, content_type="application/json", extra_headers: dict | None = None):
@@ -4962,10 +5112,67 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_port
         return self.client_address[0] in ("127.0.0.1", "::1") and host in (f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost")
 
+    def _active_bearer_hash(self) -> str | None:
+        if self.remote_bearer_hash:
+            return self.remote_bearer_hash
+        if self.remote_token:
+            return hashlib.sha256(self.remote_token.encode("utf-8")).hexdigest()
+        return None
+
     def _remote_listener_active(self) -> bool:
         if self._remote_listener:
-            return self.hub._remote_server is self.server or bool(self.remote_token)
-        return bool(self.remote_token)
+            return self.hub._remote_server is self.server or bool(self._active_bearer_hash())
+        return bool(self._active_bearer_hash())
+
+    @staticmethod
+    def _remote_route_allowed(method: str, path: str) -> bool:
+        if method == "GET":
+            if path in ("/", "/api/events", "/api/state", "/api/search", "/api/schedules"):
+                return True
+            return bool(
+                _RE_REM_ATTACHMENT.fullmatch(path)
+                or _RE_REM_TASK_READ.fullmatch(path)
+                or _RE_REM_TASK_SITE.match(path)
+            )
+        if method == "POST":
+            if path in ("/api/remote/pair", "/api/remote/logout"):
+                return True
+            return bool(_RE_REM_TASK_CTRL.fullmatch(path) or _RE_REM_MSG_PIN.fullmatch(path))
+        return False
+
+    def _extract_session_cookie(self) -> str:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+            if SESSION_COOKIE_NAME in jar:
+                return jar[SESSION_COOKIE_NAME].value
+        except Exception:
+            pass
+        return ""
+
+    def _remote_auth_kind(self, touch: bool = True) -> tuple[str, str]:
+        """Return (kind, digest): kind in ('cookie', 'bearer', ''). Never accepts legacy ath_token or URL params."""
+        auth = self.headers.get("Authorization", "")
+        bh = self._active_bearer_hash()
+        if bh and auth.startswith("Bearer "):
+            cand = auth[7:].strip()
+            if cand:
+                ch = hashlib.sha256(cand.encode("utf-8")).hexdigest()
+                if hmac.compare_digest(ch, bh):
+                    return "bearer", bh
+        raw_sess = self._extract_session_cookie()
+        if raw_sess:
+            sh = self.hub._valid_remote_session(raw_sess, touch=touch)
+            if sh:
+                return "cookie", sh
+        return "", ""
+
+    def _token_ok(self) -> bool:
+        kind, _ = self._remote_auth_kind(touch=True)
+        return bool(kind)
 
     def _query_has_forbidden_auth(self, parsed) -> str | None:
         if not parsed.query:
@@ -4976,21 +5183,6 @@ class Handler(BaseHTTPRequestHandler):
         if "pair" in qs and not (self.command == "GET" and parsed.path == "/"):
             return "配对参数禁止用于业务接口 / ?pair= is not valid on API routes"
         return None
-
-    def _token_ok(self) -> bool:
-        auth = self.headers.get("Authorization", "")
-        if self.remote_token and auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), self.remote_token):
-            return True
-        raw_cookie = self.headers.get("Cookie", "")
-        if raw_cookie:
-            jar = SimpleCookie()
-            try:
-                jar.load(raw_cookie)
-                if SESSION_COOKIE_NAME in jar and self.hub._valid_remote_session(jar[SESSION_COOKIE_NAME].value):
-                    return True
-            except Exception:
-                pass
-        return False
 
     def _host_ok(self):
         if self._is_local():
@@ -5064,6 +5256,8 @@ class Handler(BaseHTTPRequestHandler):
                     extra_headers={"Content-Security-Policy": PAIRING_PAGE_CSP},
                 )
         if not self._host_ok(): return self._send(403, {"error": "Local host only"})
+        if not self._is_local() and not self._remote_route_allowed("GET", parsed.path):
+            return self._send(403, {"error": REMOTE_DENY_MSG})
         if parsed.path == "/":
             return self._send(200, (ROOT / "static" / "index.html").read_bytes(), "text/html")
         if parsed.path == "/api/events":
@@ -5254,6 +5448,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok(): return self._send(403, {"error": "Local host only"})
         if not self._origin_ok():
             return self._send(403, {"error": "Invalid origin"})
+        if not self._is_local():
+            if not self._remote_route_allowed("POST", parsed.path):
+                return self._send(403, {"error": REMOTE_DENY_MSG})
+            if parsed.path == "/api/remote/logout":
+                raw_sess = self._extract_session_cookie()
+                self.hub.logout_remote_session(raw_sess)
+                return self._send(
+                    200,
+                    {"ok": True},
+                    extra_headers={"Set-Cookie": f"{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0"},
+                )
         if parsed.path == "/api/uploads":
             try:
                 n = int(self.headers.get("Content-Length", "0"))

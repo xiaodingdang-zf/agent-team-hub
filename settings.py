@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shlex
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -60,20 +61,68 @@ def remote_token_file() -> Path:
     return config_dir() / "remote.token"
 
 
-def ensure_remote_token(rotate: bool = False) -> str:
-    p = remote_token_file()
-    if not rotate:
+def remote_sessions_file(custom_dir: Path | None = None) -> Path:
+    return (custom_dir or config_dir()) / "remote_sessions.json"
+
+
+def load_remote_sessions(custom_dir: Path | None = None, now_ts: float | None = None) -> dict[str, dict]:
+    p = remote_sessions_file(custom_dir)
+    cur_ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        st = p.stat()
+        if not p.is_file() or (st.st_mode & 0o777) != 0o600:
+            return {}
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    items = raw.get("sessions") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return {}
+    out: dict[str, dict] = {}
+    for it in items[:32]:
+        if not isinstance(it, dict):
+            continue
+        digest = str(it.get("sha256") or "").strip().lower()
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            continue
         try:
-            st = p.stat()
-            if p.is_file() and (st.st_mode & 0o777) == 0o600:
-                tok = p.read_text(encoding="utf-8").strip()
-                if len(tok) >= 20 and all(not c.isspace() for c in tok):
-                    return tok
-        except OSError:
-            pass
-    tok = secrets.token_urlsafe(24)
-    _write_private(p, tok + "\n")
-    return tok
+            created = float(it.get("created_at") or 0)
+            expires = float(it.get("expires_at") or 0)
+            last_seen = float(it.get("last_seen_at") or created)
+        except (TypeError, ValueError):
+            continue
+        if expires <= cur_ts or created <= 0:
+            continue
+        label = str(it.get("label") or "Remote Device").strip()[:60] or "Remote Device"
+        out[digest] = {
+            "id": digest[:12],
+            "sha256": digest,
+            "created_at": created,
+            "expires_at": expires,
+            "last_seen_at": last_seen,
+            "label": label,
+        }
+    return out
+
+
+def save_remote_sessions(sessions: dict[str, dict], custom_dir: Path | None = None) -> None:
+    clean_list = []
+    for digest, it in list(sessions.items())[:32]:
+        if len(digest) != 64:
+            continue
+        clean_list.append({
+            "id": digest[:12],
+            "sha256": digest,
+            "created_at": float(it["created_at"]),
+            "expires_at": float(it["expires_at"]),
+            "last_seen_at": float(it["last_seen_at"]),
+            "label": str(it.get("label") or "Remote Device")[:60],
+        })
+    _write_private(
+        remote_sessions_file(custom_dir),
+        json.dumps({"sessions": clean_list}, ensure_ascii=False, indent=2) + "\n",
+    )
+
 
 
 def load() -> dict:

@@ -185,6 +185,222 @@ class RemoteSecurityTests(unittest.TestCase):
             root_logger.removeHandler(handler)
             root_logger.setLevel(prev_level)
 
+    def test_checkpoint_b_hashed_sessions_0600_network_roam_revocation_and_scheme1_boundary(self):
+        # Create a dev task with verify_cmd + an active discussion + an Arena task locally first
+        dev_tid = self.hub.create_task(
+            "Dev Task",
+            "Write feature",
+            ["codex"],
+            "pipeline",
+            confirm_steps=True,
+            project_dir=str(self.proj),
+            use_worktree=True,
+            verify_cmd="echo SHOULD_NEVER_RUN_FROM_REMOTE",
+        )
+        m_dev = self.hub.db.execute("SELECT id FROM messages WHERE task_id=?", (dev_tid,)).fetchone()["id"]
+        self.hub._execute(m_dev)
+
+        chat_tid = self.hub.create_task("Group Chat", "Topic", ["codex"], "discuss", rounds=1)
+        m_chat = self.hub.db.execute("SELECT id FROM messages WHERE task_id=?", (chat_tid,)).fetchone()["id"]
+        self.hub._execute(m_chat)
+
+        # Enable remote companion
+        st, _, raw = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": 0}),
+        )
+        self.assertEqual(st, 200)
+        rem1 = json.loads(raw)
+        rport = rem1["port"]
+
+        def pair_device(ua: str) -> str:
+            p = self.hub._ensure_pairing_credential(refresh=True)
+            sc, hdrs, _ = self._http(
+                rport,
+                "POST",
+                "/api/remote/pair",
+                headers={
+                    "Host": f"100.64.0.9:{rport}",
+                    "Origin": f"http://100.64.0.9:{rport}",
+                    "Content-Type": "application/json",
+                    "X-ATH-Requested-With": "web",
+                    "User-Agent": ua,
+                },
+                body=json.dumps({"code": p["code_display"]}),
+            )
+            self.assertEqual(sc, 200)
+            return hdrs["set-cookie"].split(";", 1)[0]
+
+        cookie_dev1 = pair_device("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Version/18.0 Mobile/15E148 Safari/604.1")
+        cookie_dev2 = pair_device("Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) Mobile/15E148")
+        raw_tok1 = cookie_dev1.split("=", 1)[1]
+        raw_tok2 = cookie_dev2.split("=", 1)[1]
+
+        # 1. Verify 0600 file stores ONLY SHA-256 digests, NEVER raw session tokens or legacy remote.token
+        sess_file = self.cfg / "remote_sessions.json"
+        self.assertTrue(sess_file.is_file())
+        self.assertEqual(sess_file.stat().st_mode & 0o777, 0o600)
+        disk_text = sess_file.read_text(encoding="utf-8")
+        self.assertNotIn(raw_tok1, disk_text)
+        self.assertNotIn(raw_tok2, disk_text)
+        self.assertEqual(len(json.loads(disk_text)["sessions"]), 2)
+        self.assertFalse((self.cfg / "remote.token").exists())
+
+        # Legacy Cookie: ath_token=... is rejected (403)
+        sc_legacy_ck, _, _ = self._http(
+            rport,
+            "GET",
+            "/api/state",
+            headers={"Host": f"100.64.0.9:{rport}", "Cookie": f"ath_token={raw_tok1}"},
+        )
+        self.assertEqual(sc_legacy_ck, 403)
+
+        # 2. Network roaming / UA change does NOT kick out paired mobile device
+        sc_roam, _, _ = self._http(
+            rport,
+            "GET",
+            "/api/state",
+            headers={
+                "Host": f"192.168.50.10:{rport}",
+                "Cookie": cookie_dev1,
+                "User-Agent": "CompletelyDifferentCellularProxy/1.0",
+            },
+        )
+        self.assertEqual(sc_roam, 200)
+
+        # 3. Scheme 1 Default-Deny Matrix (BOTH Cookie AND Bearer must block every tool/cmd/git write!)
+        bearer_secret = "explicit_cli_bearer_secret_1234567890"
+        self.hub._remote_server.RequestHandlerClass.remote_token = bearer_secret
+        agent_spawns = []
+        orig_run = self.hub.adapters["codex"].run
+        self.hub.adapters["codex"].run = lambda *a, **kw: (agent_spawns.append(1), orig_run(*a, **kw))[1]
+
+        forbidden_calls = [
+            ("GET", "/api/remote", None),
+            ("GET", "/api/settings", None),
+            ("GET", "/api/dirs", None),
+            ("GET", f"/api/worktree-files?project_dir={self.proj}", None),
+            ("GET", f"/api/memory?project_dir={self.proj}", None),
+            ("POST", "/api/tasks", {"title": "t", "goal": "g", "agents": ["codex"], "mode": "pipeline"}),
+            ("POST", "/api/tasks", {"title": "c", "goal": "g", "agents": ["codex"], "mode": "discuss"}),
+            ("POST", f"/api/tasks/{dev_tid}/step", {"action": "approve"}),
+            ("POST", f"/api/tasks/{dev_tid}/step", {"action": "redo", "content": "fix"}),
+            ("POST", f"/api/tasks/{dev_tid}/step", {"action": "reverify"}),
+            ("POST", f"/api/tasks/{dev_tid}/step", {"action": "force_pass", "content": "override"}),
+            ("POST", f"/api/tasks/{dev_tid}/say", {"content": "run cmd"}),
+            ("POST", f"/api/tasks/{dev_tid}/launch", {"action": "continue", "project_dir": str(self.proj)}),
+            ("POST", f"/api/tasks/{dev_tid}/git", {"action": "merge"}),
+            ("POST", f"/api/tasks/{dev_tid}/git", {"action": "rollback", "commit": "HEAD"}),
+            ("POST", f"/api/tasks/{dev_tid}/git", {"action": "pr", "title": "pr"}),
+            ("POST", f"/api/tasks/{dev_tid}/git", {"action": "reverify"}),
+            ("POST", f"/api/tasks/{dev_tid}/git", {"action": "review_lines", "summary": "edit"}),
+            ("POST", f"/api/tasks/{chat_tid}/reply", {"content": "hello"}),
+            ("POST", f"/api/tasks/{chat_tid}/continue", {}),
+            ("POST", f"/api/tasks/{chat_tid}/resume", {}),
+            ("POST", f"/api/tasks/{chat_tid}/brief", {}),
+            ("POST", f"/api/messages/{m_dev}/steer", {"content": "steer", "reset_files": True}),
+            ("POST", f"/api/messages/{m_dev}/retry", {}),
+            ("POST", "/api/schedules", {"title": "s", "goal": "g", "agents": ["codex"], "mode": "pipeline", "spec": "interval:60"}),
+            ("POST", "/api/memory", {"project_dir": str(self.proj), "content": "x"}),
+            ("POST", f"/api/tasks/{dev_tid}/distill_memory", {}),
+            ("POST", "/api/github/import", {"ref": "owner/repo#1"}),
+            ("POST", "/api/agents/codex/ping", {}),
+            ("POST", "/api/agents/codex/check", {}),
+            ("POST", "/api/agents/codex/discover_models", {}),
+            ("POST", f"/api/uploads?task={dev_tid}&name=a.txt", "raw"),
+        ]
+        for auth_hdr in (
+            {"Cookie": cookie_dev1},
+            {"Authorization": f"Bearer {bearer_secret}"},
+        ):
+            for mth, pth, payload in forbidden_calls:
+                hdrs = {"Host": f"100.64.0.9:{rport}", **auth_hdr}
+                body = None
+                if mth == "POST":
+                    hdrs["Origin"] = f"http://100.64.0.9:{rport}"
+                    hdrs["X-ATH-Requested-With"] = "web"
+                    if isinstance(payload, dict):
+                        hdrs["Content-Type"] = "application/json"
+                        body = json.dumps(payload)
+                    else:
+                        hdrs["Content-Type"] = "text/plain"
+                        body = str(payload)
+                sc_f, _, _ = self._http(rport, mth, pth, headers=hdrs, body=body)
+                self.assertEqual(sc_f, 403, f"Expected 403 on {mth} {pth} via {list(auth_hdr.keys())}, got {sc_f}")
+        self.assertEqual(agent_spawns, [])
+
+        # Allowed Scheme 1 actions DO succeed: GET /api/tasks/<id>/git, pin, archive, end, cancel
+        sc_git_ro, _, _ = self._http(rport, "GET", f"/api/tasks/{dev_tid}/git", headers={"Host": f"100.64.0.9:{rport}", "Cookie": cookie_dev1})
+        self.assertEqual(sc_git_ro, 200)
+        for pth_ok in (
+            f"/api/messages/{m_chat}/pin",
+            f"/api/tasks/{chat_tid}/end",
+            f"/api/tasks/{chat_tid}/archive",
+            f"/api/tasks/{dev_tid}/cancel",
+        ):
+            sc_allow, _, _ = self._http(
+                rport,
+                "POST",
+                pth_ok,
+                headers={
+                    "Host": f"100.64.0.9:{rport}",
+                    "Origin": f"http://100.64.0.9:{rport}",
+                    "Cookie": cookie_dev1,
+                    "Content-Type": "application/json",
+                    "X-ATH-Requested-With": "web",
+                },
+                body="{}",
+            )
+            self.assertEqual(sc_allow, 200, f"Expected 200 on {pth_ok}, got {sc_allow}")
+
+        # 4. Single-device logout revokes ONLY device 1; device 2 stays active!
+        sc_lo, hdr_lo, _ = self._http(
+            rport,
+            "POST",
+            "/api/remote/logout",
+            headers={
+                "Host": f"100.64.0.9:{rport}",
+                "Origin": f"http://100.64.0.9:{rport}",
+                "Cookie": cookie_dev1,
+                "Content-Type": "application/json",
+                "X-ATH-Requested-With": "web",
+            },
+            body="{}",
+        )
+        self.assertEqual(sc_lo, 200)
+        self.assertIn("Max-Age=0", hdr_lo.get("set-cookie", ""))
+        self.assertEqual(self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": cookie_dev1})[0], 403)
+        self.assertEqual(self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": cookie_dev2})[0], 200)
+
+        # 5. Single-device revoke from local admin by 12-char public session id, then revoke_all
+        cookie_dev3 = pair_device("Android Chrome")
+        _, _, st_raw = self._http(self.lport, "GET", "/api/remote")
+        sess_list = json.loads(st_raw)["sessions"]
+        self.assertEqual(len(sess_list), 2)
+        dev2_id = next(s["id"] for s in sess_list if "iPad" in s["label"])
+        self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"revoke_session": dev2_id}),
+        )
+        self.assertEqual(self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": cookie_dev2})[0], 403)
+        self.assertEqual(self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": cookie_dev3})[0], 200)
+
+        # Revoke all devices
+        self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": rport, "revoke_all": True}),
+        )
+        self.assertEqual(self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": cookie_dev3})[0], 403)
+
 
 if __name__ == "__main__":
     unittest.main()
