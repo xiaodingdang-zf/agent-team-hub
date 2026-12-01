@@ -152,7 +152,8 @@ def normalize_image(raw: bytes) -> tuple[bytes, str] | None:
 
 
 GIT_MARK = "agent-team-hub"
-GITIGNORE = ("# 由 Agent Team Hub 创建；大文件和依赖不进快照\n.DS_Store\nnode_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\ndist/\nbuild/\n.next/\n*.log\n.env\n.env.*\n"
+GITIGNORE = ("# 由 Agent Team Hub 创建；大文件和依赖不进快照\n.DS_Store\nnode_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\ndist/\nbuild/\n.next/\n*.log\n"
+             ".env\n.env.*\n.envrc\n.env_*\n!.env.example\n!.env.sample\n!.env.template\n!.env.dist\n"
              "*.mp4\n*.mov\n*.mkv\n*.avi\n*.wav\n*.mp3\n*.flac\n*.m4a\n*.zip\n*.tar.gz\n*.dmg\n*.psd\n")
 
 
@@ -176,6 +177,7 @@ def ensure_project_repo(path) -> str:
         if not (p / ".gitignore").exists(): (p / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
         gitdir = Path(_git(p, "rev-parse", "--absolute-git-dir", timeout=15).stdout.strip())
         (gitdir / GIT_MARK).write_text("created by Agent Team Hub\n", encoding="utf-8")
+        git_ops.exclude_sensitive_untracked(p)
         _git(p, "add", "-A", timeout=120)
         c = _git(p, "commit", "-q", "--allow-empty", "-m", "[hub] 初始快照", timeout=120)
         if c.returncode: return "已初始化 git，但初始快照失败：" + (c.stderr.strip()[-160:] or "未知原因")
@@ -190,6 +192,10 @@ def git_snapshot(path, message: str) -> bool:
     try:
         gitdir = _git(p, "rev-parse", "--absolute-git-dir", timeout=15)
         if gitdir.returncode or not (Path(gitdir.stdout.strip()) / GIT_MARK).exists(): return False
+        inh = git_ops.load_inherited_manifest(p)
+        if inh:
+            git_ops._ensure_local_git_excludes(p.resolve(), sorted(inh))
+        git_ops.exclude_sensitive_untracked(p)
         _git(p, "add", "-A", timeout=120)
         return _git(p, "commit", "-q", "-m", message[:200], timeout=120).returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -363,10 +369,10 @@ class Hub:
                       "leader": "TEXT NOT NULL DEFAULT ''", "plan": "TEXT NOT NULL DEFAULT ''", "files": "TEXT NOT NULL DEFAULT '[]'", "plan_index": "INTEGER NOT NULL DEFAULT 0", "source_chat": "TEXT NOT NULL DEFAULT ''",
                       "worktree_dir": "TEXT NOT NULL DEFAULT ''", "worktree_branch": "TEXT NOT NULL DEFAULT ''", "base_commit": "TEXT NOT NULL DEFAULT ''",
                       "verify_cmd": "TEXT NOT NULL DEFAULT ''", "merge_status": "TEXT NOT NULL DEFAULT ''", "arena_meta": "TEXT NOT NULL DEFAULT '{}'",
-                      "auto_meta": "TEXT NOT NULL DEFAULT '{}'", "model_overrides": "TEXT NOT NULL DEFAULT '{}'", "agent_sessions": "TEXT NOT NULL DEFAULT '{}'", "archived": "INTEGER NOT NULL DEFAULT 0"},
+                      "auto_meta": "TEXT NOT NULL DEFAULT '{}'", "model_overrides": "TEXT NOT NULL DEFAULT '{}'", "agent_sessions": "TEXT NOT NULL DEFAULT '{}'", "archived": "INTEGER NOT NULL DEFAULT 0", "inherit_files": "TEXT NOT NULL DEFAULT '[]'"},
             "messages": {"round": "INTEGER NOT NULL DEFAULT 0", "speaker": "TEXT", "visible_transcript_hash": "TEXT", "event_at": "REAL", "attachments": "TEXT NOT NULL DEFAULT '[]'", "kind": "TEXT NOT NULL DEFAULT ''", "sub_index": "INTEGER NOT NULL DEFAULT -1",
                          "verify_result": "TEXT NOT NULL DEFAULT ''", "usage_json": "TEXT NOT NULL DEFAULT ''", "tools_json": "TEXT NOT NULL DEFAULT '[]'", "pinned": "INTEGER NOT NULL DEFAULT 0", "model_used": "TEXT NOT NULL DEFAULT ''"},
-            "schedules": {"model_overrides": "TEXT NOT NULL DEFAULT '{}'"},
+            "schedules": {"model_overrides": "TEXT NOT NULL DEFAULT '{}'", "inherit_files": "TEXT NOT NULL DEFAULT '[]'"},
         }.items():
             existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             for column, definition in columns.items():
@@ -538,7 +544,7 @@ class Hub:
         entries: list[str] = []
         try:
             for p in sorted(root.iterdir(), key=lambda x: x.name):
-                if p.name in skip or p.name.startswith(".agent-team-hub"):
+                if p.name in skip or p.name.startswith(".agent-team-hub") or git_ops.is_local_env_file(p.name):
                     continue
                 if p.is_file():
                     entries.append(p.name)
@@ -711,7 +717,13 @@ class Hub:
             return "打回"
         return "问多多哥"
 
-    def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None, use_worktree: bool = False, verify_cmd: str = "", model_overrides: dict | None = None) -> str:
+    def list_worktree_candidates(self, raw_dir: str) -> dict:
+        if not raw_dir or not str(raw_dir).strip():
+            return {"project_dir": "", "dependency_dirs": [], "has_worktreeinclude": False, "candidates": []}
+        pdir = validate_project_dir(raw_dir, self.dev_root, (ROOT, self.root), create=False)
+        return git_ops.discover_local_worktree_candidates(pdir)
+
+    def create_task(self, title: str, goal: str, agents: list[str], mode: str, initiator: str = "local", rounds: int = 2, task_id: str | None = None, attachments: list[str] | None = None, confirm_steps: bool = False, project_dir: str | None = None, leader: str | None = None, source_chat: str | None = None, use_worktree: bool = False, verify_cmd: str = "", model_overrides: dict | None = None, inherit_files: list[str] | None = None) -> str:
         title, goal, initiator = str(title).strip(), str(goal).strip(), str(initiator).strip()
         if not title or len(title) > 200 or not goal or len(goal) > 20000 or not initiator or len(initiator) > 100:
             raise ValueError("Invalid title, goal, or initiator")
@@ -752,6 +764,11 @@ class Hub:
             raise ValueError("验收命令格式无效（上限 500 字符）")
         if verify_cmd and not project_dir:
             raise ValueError("只有填写了项目目录（开发模式）才能配置自动验收命令")
+        clean_inherit = git_ops.validate_inherit_files(inherit_files)
+        if clean_inherit and not project_dir:
+            raise ValueError("只有填写了项目目录才能选择继承本地文件")
+        if clean_inherit and mode != "arena" and not use_worktree:
+            raise ValueError("未开启 Git Worktree 沙盒时无需选择继承本地文件")
         with self.lock:
             if task_id and self.db.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone(): raise ValueError("Task id exists")
             if names: self.attachment_paths(task_id, names)
@@ -784,6 +801,8 @@ class Hub:
         )
         if project_dir:
             Path(project_dir).mkdir(parents=True, exist_ok=True)
+            if clean_inherit:
+                clean_inherit = git_ops.validate_inherit_files(clean_inherit, project_dir)
             git_note = ensure_project_repo(project_dir)
             git_snapshot(project_dir, f"[hub] 任务开始前：{title[:60]}")
             info = git_ops.repo_info(project_dir)
@@ -791,12 +810,13 @@ class Hub:
             if mode == "arena":
                 slots = {}
                 for c in contenders:
-                    wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=c)
+                    wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=c, inherit_files=clean_inherit)
                     slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
                 arena_meta = {"contenders": contenders, "judge": leader, "slots": slots, "winner": "", "recommended": ""}
-                git_note = f"竞技场隔离沙盒：已为 {', '.join(contenders)} 各创建独立 Git Worktree 分支并行开发，互不干扰"
+                inh_tag = f"；已按选择复制本地文件：{', '.join(clean_inherit[:5])}" if clean_inherit else "；默认未复制 .env* 与本地私有文件"
+                git_note = f"竞技场隔离沙盒：已为 {', '.join(contenders)} 各创建独立 Git Worktree 分支并行开发{inh_tag}"
             elif use_worktree and mode != "auto":
-                wt = git_ops.create_worktree(project_dir, self.root, task_id)
+                wt = git_ops.create_worktree(project_dir, self.root, task_id, inherit_files=clean_inherit)
                 worktree_dir, worktree_branch, base_commit, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
         elif mode == "arena":
             arena_meta = {"contenders": contenders, "judge": leader, "slots": {c: {"status": "queued"} for c in contenders}, "winner": "", "recommended": ""}
@@ -804,9 +824,9 @@ class Hub:
             self._remember_models(clean_models)
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir,worktree_dir,worktree_branch,base_commit,verify_cmd,arena_meta,auto_meta,model_overrides) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                self.db.execute("INSERT INTO tasks(id,title,goal,agents,mode,initiator,status,created_at,round,round_limit,confirm_steps,project_dir,worktree_dir,worktree_branch,base_commit,verify_cmd,arena_meta,auto_meta,model_overrides,inherit_files) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (task_id, title, goal, json.dumps(agents), mode, initiator, "queued", now(), 1 if mode == "discuss" else 0, rounds if mode == "discuss" else 0,
-                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir, worktree_dir, worktree_branch, base_commit, verify_cmd, json.dumps(arena_meta, ensure_ascii=False), json.dumps(auto_meta, ensure_ascii=False), json.dumps(clean_models, ensure_ascii=False)))
+                                 1 if (confirm_steps is True and mode != "discuss") else 0, project_dir, worktree_dir, worktree_branch, base_commit, verify_cmd, json.dumps(arena_meta, ensure_ascii=False), json.dumps(auto_meta, ensure_ascii=False), json.dumps(clean_models, ensure_ascii=False), json.dumps(clean_inherit, ensure_ascii=False)))
                 if git_note: self.db.execute("UPDATE tasks SET git_note=? WHERE id=?", (git_note, task_id))
                 if names and mode != "discuss": self.db.execute("UPDATE tasks SET files=? WHERE id=?", (json.dumps(names), task_id))
                 if names and mode == "discuss":
@@ -2223,8 +2243,15 @@ class Hub:
 
     def _project_docs(self, task, limit=12000) -> str:
         """Markdown files at the top of the project dir, newest first, for agents that cannot read files."""
-        root = Path(self._active_dir(task))
-        try: files = sorted((f for f in root.glob("*.md") if f.is_file() and not f.name.startswith(".")), key=lambda f: f.stat().st_mtime, reverse=True)
+        active = self._active_dir(task)
+        root = Path(active)
+        blocked = self._blocked_preview_paths(task, active)
+        try:
+            files = sorted(
+                (f for f in root.glob("*.md") if f.is_file() and not f.is_symlink() and not f.name.startswith(".") and f.name not in blocked),
+                key=lambda f: f.stat().st_mtime,
+                reverse=True,
+            )
         except OSError: return ""
         parts, size = [], 0
         for f in files:
@@ -2606,6 +2633,9 @@ class Hub:
                 raise ValueError("只有填写了落地项目目录（开发模式）才能配置自动验收门禁命令")
             if not verify_cmd and project_dir and task["verify_cmd"] and "verify_cmd" not in data:
                 verify_cmd = task["verify_cmd"]
+            req_inherit = git_ops.validate_inherit_files(data.get("inherit_files"))
+            if req_inherit and not project_dir:
+                raise ValueError("只有填写了落地项目目录才能选择继承本地文件")
 
             deliverables = self._collect_task_deliverables(task)
             digest_parts: list[str] = []
@@ -2692,6 +2722,7 @@ class Hub:
                 use_worktree=bool(project_dir and use_worktree),
                 verify_cmd=verify_cmd if project_dir else "",
                 model_overrides=clean_models,
+                inherit_files=req_inherit if (project_dir and use_worktree) else None,
             )
             with self.lock:
                 self.db.execute(
@@ -2718,15 +2749,23 @@ class Hub:
             base_commit = task["base_commit"]
             git_note = task["git_note"]
             merge_status = task["merge_status"]
+            saved_inherit_json = task["inherit_files"] or "[]"
         elif project_dir:
             Path(project_dir).mkdir(parents=True, exist_ok=True)
+            if req_inherit and use_worktree:
+                req_inherit = git_ops.validate_inherit_files(req_inherit, project_dir)
+            else:
+                req_inherit = []
             git_note = ensure_project_repo(project_dir)
             git_snapshot(project_dir, f"[hub] 实装阶段开始前：{task['title'][:50]}")
             info = git_ops.repo_info(project_dir)
             base_commit = info.get("head") or ""
             if use_worktree:
-                wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=f"exec{int(time.time()) % 10000}")
+                wt = git_ops.create_worktree(project_dir, self.root, task_id, suffix=f"exec{int(time.time()) % 10000}", inherit_files=req_inherit)
                 worktree_dir, worktree_branch, base_commit, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
+            saved_inherit_json = json.dumps(req_inherit, ensure_ascii=False)
+        else:
+            saved_inherit_json = "[]"
 
         active_dir = worktree_dir or project_dir
         if active_dir:
@@ -2747,7 +2786,7 @@ class Hub:
                     note_entry += "\n上游阶段核心交付摘要：\n" + self._clip(digest, 3500)
                 notes = json.loads(fresh["notes"] or "[]") + [note_entry]
                 self.db.execute(
-                    "UPDATE tasks SET mode='leader',agents=?,leader=?,confirm_steps=?,project_dir=?,worktree_dir=?,worktree_branch=?,base_commit=?,git_note=?,verify_cmd=?,merge_status=?,model_overrides=?,notes=?,pending_mid=NULL,pending_kind=NULL WHERE id=?",
+                    "UPDATE tasks SET mode='leader',agents=?,leader=?,confirm_steps=?,project_dir=?,worktree_dir=?,worktree_branch=?,base_commit=?,git_note=?,verify_cmd=?,merge_status=?,model_overrides=?,inherit_files=?,notes=?,pending_mid=NULL,pending_kind=NULL WHERE id=?",
                     (
                         json.dumps(agents),
                         leader,
@@ -2760,6 +2799,7 @@ class Hub:
                         verify_cmd if project_dir else "",
                         merge_status,
                         json.dumps(clean_models, ensure_ascii=False),
+                        saved_inherit_json,
                         json.dumps(notes, ensure_ascii=False),
                         task_id,
                     ),
@@ -3460,6 +3500,10 @@ class Hub:
             "leader": chosen_leader,
         })
         names = json.loads(task["files"] or "[]")
+        try:
+            task_inherit = json.loads(task["inherit_files"] or "[]") or []
+        except (TypeError, ValueError, IndexError):
+            task_inherit = []
         wt_dir, wt_branch, base_sha, git_note = task["worktree_dir"], task["worktree_branch"], task["base_commit"], task["git_note"]
 
         if strategy == "arena":
@@ -3469,11 +3513,12 @@ class Hub:
             if has_dev:
                 for c in contenders:
                     try:
-                        wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"], suffix=c)
+                        wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"], suffix=c, inherit_files=task_inherit)
                         slots[c] = {"worktree_dir": wt["worktree_dir"], "branch": wt["branch"], "base_commit": wt["base_commit"], "status": "queued"}
                     except Exception:
                         slots[c] = {"status": "queued"}
-                git_note = f"竞技场隔离沙盒：已自动为 {', '.join(contenders)} 创建独立 Git Worktree 分支并行比稿"
+                inh_tag = f"；已按选择复制本地文件：{', '.join(task_inherit[:5])}" if task_inherit else "；默认未复制 .env* 与本地私有文件"
+                git_note = f"竞技场隔离沙盒：已自动为 {', '.join(contenders)} 创建独立 Git Worktree 分支并行比稿{inh_tag}"
             else:
                 slots = {c: {"status": "queued"} for c in contenders}
             arena_meta = {"contenders": contenders, "judge": chosen_leader, "slots": slots, "winner": "", "recommended": ""}
@@ -3494,7 +3539,7 @@ class Hub:
 
         if has_dev and auto_meta.get("use_worktree") and not wt_dir:
             try:
-                wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"])
+                wt = git_ops.create_worktree(task["project_dir"], self.root, task["id"], inherit_files=task_inherit)
                 wt_dir, wt_branch, base_sha, git_note = wt["worktree_dir"], wt["branch"], wt["base_commit"], wt["note"]
             except Exception as exc:
                 git_note = f"Worktree 创建跳过，直接在项目目录运行（{str(exc)[:80]}）"
@@ -4006,6 +4051,10 @@ class Hub:
             d["model_overrides"] = json.loads(d.get("model_overrides") or "{}") or {}
         except (TypeError, ValueError):
             d["model_overrides"] = {}
+        try:
+            d["inherit_files"] = json.loads(d.get("inherit_files") or "[]") or []
+        except (TypeError, ValueError):
+            d["inherit_files"] = []
         d["spec_label"] = extras.describe_schedule(d["spec"])
         return d
 
@@ -4040,6 +4089,8 @@ class Hub:
             raise ValueError("只有填写了项目目录才能配置自动验收命令")
         spec = extras.validate_schedule_spec(data.get("spec") or "")
         clean_models = settings_mod.validate_model_map(data.get("model_overrides"))
+        use_wt = bool(pdir and (data.get("use_worktree") or mode == "arena"))
+        sched_inherit = git_ops.validate_inherit_files(data.get("inherit_files"), pdir if (pdir and Path(pdir).is_dir() and use_wt) else None) if use_wt else []
         next_ts = extras.compute_next_run(spec)
         sid = uuid.uuid4().hex[:16]
         with self.lock:
@@ -4048,8 +4099,8 @@ class Hub:
                     raise ValueError(f"未知的 AI 成员：{a}")
             self._remember_models(clean_models)
             self.db.execute(
-                "INSERT INTO schedules(id,title,goal,agents,mode,leader,project_dir,use_worktree,verify_cmd,spec,enabled,next_run_at,created_at,model_overrides) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (sid, title, goal, json.dumps(agents), mode, leader, pdir, 1 if data.get("use_worktree") else 0, verify_cmd, spec, 1, next_ts, now(), json.dumps(clean_models, ensure_ascii=False)),
+                "INSERT INTO schedules(id,title,goal,agents,mode,leader,project_dir,use_worktree,verify_cmd,spec,enabled,next_run_at,created_at,model_overrides,inherit_files) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, title, goal, json.dumps(agents), mode, leader, pdir, 1 if data.get("use_worktree") else 0, verify_cmd, spec, 1, next_ts, now(), json.dumps(clean_models, ensure_ascii=False), json.dumps(sched_inherit, ensure_ascii=False)),
             )
             row = self.db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
             out = self._format_schedule(row)
@@ -4081,6 +4132,10 @@ class Hub:
             m_ov = json.loads(row["model_overrides"] or "{}") or {}
         except (TypeError, ValueError, IndexError):
             m_ov = {}
+        try:
+            inh_files = json.loads(row["inherit_files"] or "[]") or []
+        except (TypeError, ValueError, IndexError):
+            inh_files = []
         stamp = datetime.now().astimezone().strftime("%m-%d %H:%M")
         t_title = f"{row['title'][:170]} · {stamp}"
         tid = self.create_task(
@@ -4094,6 +4149,7 @@ class Hub:
             use_worktree=bool(row["use_worktree"]),
             verify_cmd=row["verify_cmd"] or "",
             model_overrides=m_ov,
+            inherit_files=inh_files if (row["project_dir"] and (row["use_worktree"] or row["mode"] == "arena")) else None,
         )
         with self.lock:
             self.db.execute("UPDATE schedules SET last_run_at=?,last_task_id=? WHERE id=?", (now(), tid, row["id"]))
@@ -4145,14 +4201,33 @@ class Hub:
         changed = {f["path"] for f in (gi.get("files") or [])} if gi.get("enabled") else set()
         return wdir, "", [], changed
 
+    def _blocked_preview_paths(self, task_row, workspace_dir: str = "") -> set[str]:
+        if not task_row:
+            return set()
+        blocked: set[str] = set()
+        try:
+            for rel_p in json.loads(task_row["inherit_files"] or "[]") or []:
+                if isinstance(rel_p, str) and rel_p:
+                    blocked.add(rel_p)
+        except (TypeError, ValueError, IndexError):
+            pass
+        if workspace_dir:
+            blocked.update(git_ops.load_inherited_manifest(workspace_dir))
+        if task_row["project_dir"]:
+            blocked.update(git_ops.untracked_sensitive_paths(task_row["project_dir"]))
+        return blocked
+
     def task_files(self, task_id: str, agent: str = "") -> dict:
         wdir, pick, contenders, changed = self._resolve_task_workspace(task_id, agent)
         if not wdir:
             return {"enabled": False, "files": [], "arena_agent": "", "arena_contenders": []}
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        blocked = self._blocked_preview_paths(task, wdir)
         return {
             "enabled": True,
             "workspace": wdir,
-            "files": extras.list_workspace_files(wdir, changed_paths=changed),
+            "files": extras.list_workspace_files(wdir, changed_paths=changed, blocked_paths=blocked),
             "arena_agent": pick,
             "arena_contenders": contenders,
         }
@@ -4161,13 +4236,17 @@ class Hub:
         wdir, *_ = self._resolve_task_workspace(task_id, agent)
         if not wdir:
             raise ValueError("该任务未关联项目目录")
-        return extras.read_workspace_preview(wdir, rel_path)
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return extras.read_workspace_preview(wdir, rel_path, blocked_paths=self._blocked_preview_paths(task, wdir))
 
     def task_file_raw(self, task_id: str, rel_path: str, agent: str = "") -> Path:
         wdir, *_ = self._resolve_task_workspace(task_id, agent)
         if not wdir:
             raise ValueError("该任务未关联项目目录")
-        return extras.resolve_safe_file(wdir, rel_path)
+        with self.lock:
+            task = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return extras.resolve_safe_file(wdir, rel_path, blocked_paths=self._blocked_preview_paths(task, wdir))
 
     def _current_remote_token(self, rotate: bool = False) -> str:
         if self._is_prod:
@@ -4699,6 +4778,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/dirs":
             try: return self._send(200, self.hub.list_dirs(parse_qs(parsed.query).get("path", [""])[0]))
             except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
+        if parsed.path == "/api/worktree-files":
+            try: return self._send(200, self.hub.list_worktree_candidates(parse_qs(parsed.query).get("project_dir", [""])[0]))
+            except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
         if parsed.path == "/api/memory":
             try: return self._send(200, self.hub.get_project_memory(parse_qs(parsed.query).get("project_dir", [""])[0]))
             except ValueError as exc: return self._send(400, {"error": str(exc)[:200]})
@@ -4801,7 +4883,7 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             if path == "/api/tasks":
                 raw_agents = data.get("agents") if "agents" in data else ([] if data.get("mode") == "auto" else None)
-                result = {"id": self.hub.create_task(data["title"], data["goal"], raw_agents, data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "", data.get("model_overrides"))}
+                result = {"id": self.hub.create_task(data["title"], data["goal"], raw_agents, data["mode"], data.get("initiator", "web"), data.get("rounds", 2), data.get("task_id"), data.get("attachments"), data.get("confirm_steps") is True, data.get("project_dir"), data.get("leader"), data.get("source_chat"), data.get("use_worktree") is True, data.get("verify_cmd") or "", data.get("model_overrides"), data.get("inherit_files"))}
             elif path.startswith("/api/tasks/") and path.endswith("/git"):
                 result = self.hub.task_git_action(path.split("/")[3], data)
             elif path.startswith("/api/tasks/") and path.endswith("/launch"):

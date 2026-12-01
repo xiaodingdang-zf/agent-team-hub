@@ -927,38 +927,63 @@ class V13FeaturesTests(unittest.TestCase):
                 return (b, resp.headers.get("Content-Type", "")) if raw else json.loads(b.decode("utf-8"))
 
         try:
-            # 1. Smart Worktree Hydration + Zero Git Pollution + .env Preview Protection
-            tid = local_req("/api/tasks", {
-                "title": "验证沙盒环境继承与视觉预览",
-                "goal": "检查 node_modules/.venv/.env/.worktreeinclude",
+            # 1. Opt-in Worktree Hydration: deps symlinked by default, .env* & .worktreeinclude NOT copied unless selected
+            cand_resp = local_req(f"/api/worktree-files?project_dir={urllib.parse.quote(str(proj))}")
+            cand_paths = {c["path"] for c in cand_resp["candidates"]}
+            self.assertIn(".env", cand_paths)
+            self.assertIn("config/dev.local.json", cand_paths)
+            self.assertNotIn("test_only", json.dumps(cand_resp))
+
+            tid_default = local_req("/api/tasks", {
+                "title": "默认不复制本地敏感配置",
+                "goal": "检查默认仅软链依赖目录",
                 "agents": ["codex"],
                 "mode": "pipeline",
                 "project_dir": str(proj),
                 "use_worktree": True,
             })["id"]
-            t_row = hub.snapshot(tid)["tasks"][0]
+            wt_default = Path(hub.snapshot(tid_default)["tasks"][0]["worktree_dir"])
+            self.assertTrue((wt_default / "node_modules").is_symlink())
+            self.assertTrue((wt_default / ".venv").is_symlink())
+            self.assertFalse((wt_default / ".env").exists())
+            self.assertFalse((wt_default / "config" / "dev.local.json").exists())
+
+            tid = local_req("/api/tasks", {
+                "title": "验证沙盒环境继承与视觉预览",
+                "goal": "检查显式选择 .env 与 config/dev.local.json",
+                "agents": ["codex"],
+                "mode": "pipeline",
+                "project_dir": str(proj),
+                "use_worktree": True,
+                "inherit_files": [".env", "config/dev.local.json"],
+            })["id"]
+            t_row = next(x for x in hub.snapshot(tid)["tasks"] if x["id"] == tid)
             wt_dir = Path(t_row["worktree_dir"])
             self.assertTrue((wt_dir / "node_modules").is_symlink())
             self.assertTrue((wt_dir / ".venv").is_symlink())
             self.assertTrue((wt_dir / ".env").is_file())
             self.assertEqual((wt_dir / ".env").stat().st_mode & 0o777, 0o600)
             self.assertTrue((wt_dir / "config" / "dev.local.json").is_file())
-            self.assertIn("已自动继承环境", t_row["git_note"])
+            self.assertEqual((wt_dir / "config" / "dev.local.json").stat().st_mode & 0o777, 0o600)
+            self.assertIn("已按选择复制本地文件", t_row["git_note"])
 
             mid = hub.db.execute("SELECT id FROM messages WHERE task_id=?", (tid,)).fetchone()[0]
             hub._execute(mid)
             gi = local_req(f"/api/tasks/{tid}/git")
             committed_paths = {f["path"] for f in gi["files"]}
             self.assertNotIn(".env", committed_paths)
+            self.assertNotIn("config/dev.local.json", committed_paths)
             self.assertNotIn("node_modules", committed_paths)
 
             flist = {f["path"] for f in local_req(f"/api/tasks/{tid}/files")["files"]}
             self.assertIn(".env.example", flist)
             self.assertNotIn(".env", flist)
-            with self.assertRaises(urllib.error.HTTPError) as env_err:
-                local_req(f"/api/tasks/{tid}/file?path=.env")
-            self.assertEqual(env_err.exception.code, 400)
-            env_err.exception.close()
+            self.assertNotIn("config/dev.local.json", flist)
+            for blocked_p in (".env", "config/dev.local.json"):
+                with self.assertRaises(urllib.error.HTTPError) as env_err:
+                    local_req(f"/api/tasks/{tid}/file?path={urllib.parse.quote(blocked_p)}")
+                self.assertEqual(env_err.exception.code, 400)
+                env_err.exception.close()
 
             # 2. Design Mode Multi-File Site Serving + Inspector Script Injection
             html_bytes, ctype = local_req(f"/api/tasks/{tid}/site/ui/index.html?inspect=1", raw=True)

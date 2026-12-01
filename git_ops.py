@@ -7,10 +7,11 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 GIT_MARK = "agent-team-hub"
 MAX_DIFF_CHARS = 200_000
@@ -19,6 +20,337 @@ SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 BRANCH_SAFE = re.compile(r"[^a-zA-Z0-9._-]+")
 HYDRATE_SYMLINK_DIRS = ("node_modules", ".venv", "venv", "vendor", ".pnpm-store")
 ENV_TEMPLATE_NAMES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+INHERIT_SKIP_DIRS = {
+    ".git", *HYDRATE_SYMLINK_DIRS, "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".next", "dist", "build", ".tox", ".nox",
+}
+MAX_INHERIT_FILES = 32
+MAX_INHERIT_FILE_BYTES = 1024 * 1024
+INHERITED_MANIFEST = "hub-inherited-files.json"
+
+
+def is_local_env_file(name: str) -> bool:
+    """True for local .env* files (excluding committed example/template files)."""
+    low = str(name or "").lower()
+    if low in ENV_TEMPLATE_NAMES:
+        return False
+    return low == ".env" or low.startswith(".env.") or low == ".envrc" or low.startswith(".env_")
+
+
+def _gitdir_of(path: Path | str) -> Path | None:
+    p = Path(path)
+    dot_git = p / ".git"
+    try:
+        if dot_git.is_symlink():
+            return None
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.startswith("gitdir:"):
+                gd = Path(raw.split(":", 1)[1].strip())
+                return (gd if gd.is_absolute() else (p / gd)).resolve()
+    except OSError:
+        return None
+    return None
+
+
+def load_inherited_manifest(workspace_dir: Path | str) -> set[str]:
+    """Return relative POSIX paths explicitly inherited into a worktree (stored in private gitdir)."""
+    if not workspace_dir:
+        return set()
+    gd = _gitdir_of(workspace_dir)
+    if not gd:
+        return set()
+    mf = gd / INHERITED_MANIFEST
+    try:
+        if not mf.is_file() or mf.is_symlink():
+            return set()
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        return {str(x) for x in data if isinstance(x, str) and x} if isinstance(data, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _has_symlink_component(root: Path, parts: tuple[str, ...], check_leaf: bool = True) -> bool:
+    cur = root
+    limit = len(parts) if check_leaf else max(0, len(parts) - 1)
+    for idx in range(limit):
+        cur = cur / parts[idx]
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def normalize_rel_file_path(raw: str) -> str:
+    """Validate syntax of a concrete relative path inside project_dir (reject globs, traversal,絕對路径)."""
+    if not isinstance(raw, str):
+        raise ValueError("继承文件路径必须是字符串")
+    s = raw.strip()
+    if not s or len(s) > 400:
+        raise ValueError("继承文件路径不能为空或过长")
+    if "\x00" in s or any(ord(c) < 32 for c in s):
+        raise ValueError("继承文件路径包含非法控制字符")
+    if "\\" in s or s.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", s):
+        raise ValueError(f"只允许填写项目内的相对路径，禁止绝对路径或反斜杠：{s}")
+    if any(ch in s for ch in ("*", "?", "[", "]")):
+        raise ValueError(f"请指定具体文件相对路径，不支持通配符：{s}")
+    parts = PurePosixPath(s).parts
+    if not parts or "//" in s:
+        raise ValueError(f"无效的相对路径：{s}")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ValueError(f"禁止越界相对路径：{s}")
+        if part == ".git":
+            raise ValueError(f"禁止选择 .git 目录内文件：{s}")
+    if parts[0] in HYDRATE_SYMLINK_DIRS:
+        raise ValueError(f"依赖目录 {parts[0]} 已支持自动软链，无需按文件复制：{s}")
+    return "/".join(parts)
+
+
+def validate_inherit_files(raw_paths, proj: Path | str | None = None) -> list[str]:
+    """Validate user-selected relative file paths; when proj is given, strictly verify regular in-bounds files."""
+    if raw_paths is None:
+        return []
+    if not isinstance(raw_paths, list):
+        raise ValueError("inherit_files 必须是相对路径数组")
+    if len(raw_paths) > MAX_INHERIT_FILES:
+        raise ValueError(f"单次任务最多显式选择 {MAX_INHERIT_FILES} 个继承文件")
+    proj_root: Path | None = None
+    if proj is not None:
+        proj_root = Path(proj).resolve()
+        if not proj_root.is_dir():
+            raise ValueError("项目目录不存在，无法校验继承文件路径")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_paths:
+        rel_str = normalize_rel_file_path(item)
+        if rel_str in seen:
+            continue
+        seen.add(rel_str)
+        if proj_root is not None:
+            parts = tuple(rel_str.split("/"))
+            if _has_symlink_component(proj_root, parts, check_leaf=True):
+                raise ValueError(f"禁止继承符号链接路径：{rel_str}")
+            src = proj_root.joinpath(*parts)
+            try:
+                st = src.lstat()
+            except OSError as exc:
+                raise ValueError(f"继承文件不存在：{rel_str}") from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"继承路径不是普通文件：{rel_str}")
+            try:
+                resolved = src.resolve(strict=True)
+            except OSError as exc:
+                raise ValueError(f"继承文件无法解析：{rel_str}") from exc
+            if resolved == proj_root or not resolved.is_relative_to(proj_root):
+                raise ValueError(f"禁止继承项目目录以外的文件：{rel_str}")
+            if st.st_size > MAX_INHERIT_FILE_BYTES:
+                raise ValueError(f"继承文件超过 1 MB 上限：{rel_str}")
+        out.append(rel_str)
+    return out
+
+
+def _safe_worktreeinclude_matches(proj: Path) -> list[str]:
+    """Return relative POSIX paths matched by .worktreeinclude (for candidate UI & git exclude ONLY, never auto-copied)."""
+    inc_file = proj / ".worktreeinclude"
+    if not inc_file.is_file() or inc_file.is_symlink():
+        return []
+    try:
+        raw_inc = inc_file.read_text(encoding="utf-8", errors="replace")[:16384]
+    except OSError:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in raw_inc.splitlines():
+        pat = line.strip()
+        if not pat or pat.startswith(("#", "!", "/")) or ".." in pat or "\\" in pat or "\x00" in pat:
+            continue
+        try:
+            matches = sorted(proj.glob(pat), key=lambda p: p.as_posix())[:40]
+        except (OSError, ValueError):
+            continue
+        for m in matches:
+            try:
+                if m.is_symlink():
+                    continue
+                st = m.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_INHERIT_FILE_BYTES:
+                    continue
+                res_m = m.resolve(strict=True)
+                if res_m == proj or not res_m.is_relative_to(proj):
+                    continue
+                rel = res_m.relative_to(proj)
+                if any(part in INHERIT_SKIP_DIRS for part in rel.parts):
+                    continue
+                if _has_symlink_component(proj, rel.parts, check_leaf=True):
+                    continue
+                rel_str = rel.as_posix()
+                if rel_str == ".worktreeinclude" or rel_str in seen:
+                    continue
+                seen.add(rel_str)
+                found.append(rel_str)
+            except OSError:
+                continue
+    return found
+
+
+def untracked_sensitive_paths(proj: Path | str) -> set[str]:
+    """Return untracked local .env* and .worktreeinclude-matched relative paths in proj."""
+    if not proj:
+        return set()
+    root = Path(proj)
+    if not root.is_dir():
+        return set()
+    root = root.resolve()
+    tracked: set[str] = set()
+    if _gitdir_of(root) is not None:
+        ls = run_git(root, "ls-files", timeout=10)
+        if ls.returncode == 0:
+            tracked = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
+    out: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).resolve().relative_to(root)
+        if len(rel_dir.parts) > 3:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in INHERIT_SKIP_DIRS and not (Path(dirpath) / d).is_symlink()
+        ]
+        for fn in sorted(filenames):
+            if not is_local_env_file(fn):
+                continue
+            fp = Path(dirpath) / fn
+            try:
+                if fp.is_symlink() or not stat.S_ISREG(fp.lstat().st_mode):
+                    continue
+                rel_s = fp.resolve(strict=True).relative_to(root).as_posix()
+            except OSError:
+                continue
+            if rel_s not in tracked:
+                out.add(rel_s)
+    for rel_s in _safe_worktreeinclude_matches(root):
+        if rel_s not in tracked:
+            out.add(rel_s)
+    return out
+
+
+def exclude_sensitive_untracked(proj: Path | str) -> None:
+    """Prevent Hub auto-snapshots from committing untracked .env* or .worktreeinclude files."""
+    if not proj:
+        return
+    p = Path(proj)
+    if not p.is_dir() or _gitdir_of(p) is None:
+        return
+    rels = sorted(untracked_sensitive_paths(p))
+    if rels:
+        _ensure_local_git_excludes(p.resolve(), rels)
+
+
+def discover_local_worktree_candidates(proj: Path | str) -> dict:
+    """Discover candidate local relative paths for explicit Worktree selection (NEVER reads or returns file contents)."""
+    p = Path(proj)
+    if not p.exists():
+        return {"project_dir": str(p), "dependency_dirs": [], "has_worktreeinclude": False, "candidates": []}
+    root = p.resolve()
+    if not root.is_dir():
+        return {"project_dir": str(root), "dependency_dirs": [], "has_worktreeinclude": False, "candidates": []}
+
+    dep_dirs: list[str] = []
+    for d in HYDRATE_SYMLINK_DIRS:
+        sd = root / d
+        try:
+            if sd.is_dir() and not sd.is_symlink() and sd.resolve().is_relative_to(root):
+                dep_dirs.append(d)
+        except OSError:
+            continue
+
+    tracked: set[str] = set()
+    if _gitdir_of(root) is not None:
+        ls = run_git(root, "ls-files", timeout=10)
+        if ls.returncode == 0:
+            tracked = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
+
+    candidates: list[dict] = []
+    seen: set[str] = set()
+
+    def add_cand(rel_s: str, source: str) -> None:
+        if rel_s in seen or rel_s in tracked or len(candidates) >= 40:
+            return
+        seen.add(rel_s)
+        candidates.append({"path": rel_s, "source": source})
+
+    # 1. Local .env* files (up to depth 3)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).resolve().relative_to(root)
+        if len(rel_dir.parts) > 3:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in INHERIT_SKIP_DIRS and not (Path(dirpath) / d).is_symlink()
+        ]
+        for fn in sorted(filenames):
+            if not is_local_env_file(fn):
+                continue
+            fp = Path(dirpath) / fn
+            try:
+                if fp.is_symlink():
+                    continue
+                st = fp.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_INHERIT_FILE_BYTES:
+                    continue
+                rel = fp.resolve(strict=True).relative_to(root)
+                if _has_symlink_component(root, rel.parts, check_leaf=True):
+                    continue
+                add_cand(rel.as_posix(), "env")
+            except OSError:
+                continue
+
+    # 2. .worktreeinclude candidate paths (listed for explicit opt-in only, never auto-copied)
+    for rel_s in _safe_worktreeinclude_matches(root):
+        add_cand(rel_s, "worktreeinclude")
+
+    # 3. Other small gitignored local config files if repo already uses git
+    if _gitdir_of(root) is not None and len(candidates) < 40:
+        ign = run_git(root, "ls-files", "--others", "--ignored", "--exclude-standard", timeout=10)
+        if ign.returncode == 0:
+            for raw_ln in ign.stdout.splitlines():
+                rel_cand = raw_ln.strip()
+                if not rel_cand or rel_cand.endswith("/") or rel_cand.endswith((".pyc", ".pyo", ".log", ".DS_Store")):
+                    continue
+                try:
+                    norm = normalize_rel_file_path(rel_cand)
+                except ValueError:
+                    continue
+                parts = tuple(norm.split("/"))
+                if any(part in INHERIT_SKIP_DIRS or part == ".DS_Store" for part in parts):
+                    continue
+                if _has_symlink_component(root, parts, check_leaf=True):
+                    continue
+                fp = root.joinpath(*parts)
+                try:
+                    st = fp.lstat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_INHERIT_FILE_BYTES:
+                        continue
+                except OSError:
+                    continue
+                add_cand(norm, "ignored")
+                if len(candidates) >= 40:
+                    break
+
+    inc_f = root / ".worktreeinclude"
+    has_inc = bool(inc_f.is_file() and not inc_f.is_symlink())
+    return {
+        "project_dir": str(root),
+        "dependency_dirs": dep_dirs,
+        "has_worktreeinclude": has_inc,
+        "candidates": candidates,
+    }
 
 
 def _ensure_local_git_excludes(wt_dir: Path, rel_paths: list[str]) -> None:
@@ -49,18 +381,25 @@ def _ensure_local_git_excludes(wt_dir: Path, rel_paths: list[str]) -> None:
         pass
 
 
-def hydrate_worktree(proj: Path, wt_dir: Path) -> list[str]:
-    """Inherit untracked dependencies (node_modules/.venv symlinks), .env*, and .worktreeinclude into wt_dir."""
-    proj = proj.resolve()
-    wt_dir = wt_dir.resolve()
+def hydrate_worktree(proj: Path, wt_dir: Path, inherit_files: list[str] | None = None) -> list[str]:
+    """Inherit untracked dependency symlinks (node_modules/.venv) and ONLY user-selected local files.
+
+    New worktrees NEVER auto-copy .env* or .worktreeinclude-matched files by default.
+    Every requested path in inherit_files is re-validated against proj and wt_dir before copying.
+    """
+    proj = Path(proj).resolve()
+    wt_dir = Path(wt_dir).resolve()
+    validated_files = validate_inherit_files(inherit_files, proj)
+
     hydrated: list[str] = []
     excluded: list[str] = []
+    copied_files: list[str] = []
 
-    # 1. Zero-copy symlink of heavy dependency directories
+    # 1. Zero-copy symlink of heavy dependency directories (preserved)
     for d in HYDRATE_SYMLINK_DIRS:
         src = proj / d
         dst = wt_dir / d
-        if dst.exists() or dst.is_symlink() or not src.is_dir():
+        if dst.exists() or dst.is_symlink() or src.is_symlink() or not src.is_dir():
             continue
         try:
             resolved = src.resolve()
@@ -72,70 +411,45 @@ def hydrate_worktree(proj: Path, wt_dir: Path) -> list[str]:
         except OSError:
             continue
 
-    # 2. Safe copy of top-level local .env* files (mode 0600, never symlinked outside proj, never committed)
-    try:
-        entries = sorted(proj.iterdir(), key=lambda p: p.name)
-    except OSError:
-        entries = []
-    for src in entries:
-        name = src.name
-        if not (name == ".env" or name.startswith(".env.")):
+    # 2. Copy ONLY explicitly selected, strictly validated relative file paths (mode 0600, Git-excluded)
+    for rel_str in validated_files:
+        parts = tuple(rel_str.split("/"))
+        if _has_symlink_component(proj, parts, check_leaf=True):
+            raise ValueError(f"禁止继承符号链接路径：{rel_str}")
+        if _has_symlink_component(wt_dir, parts, check_leaf=True):
+            raise ValueError(f"目标隔离工作区存在异常符号链接：{rel_str}")
+        src = proj.joinpath(*parts)
+        st = src.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"继承路径不是普通文件：{rel_str}")
+        resolved_src = src.resolve(strict=True)
+        if resolved_src == proj or not resolved_src.is_relative_to(proj):
+            raise ValueError(f"禁止继承越界路径：{rel_str}")
+        dst = wt_dir.joinpath(*parts)
+        if dst.is_symlink():
+            raise ValueError(f"目标路径是符号链接：{rel_str}")
+        if dst.exists():
+            # Already checked out as a tracked file in the worktree; do not overwrite tracked baseline.
             continue
-        if name.lower() in ENV_TEMPLATE_NAMES:
-            continue
-        dst = wt_dir / name
-        if dst.exists() or dst.is_symlink() or src.is_symlink():
-            continue
-        try:
-            resolved = src.resolve()
-            if not resolved.is_relative_to(proj) or not resolved.is_file() or resolved.stat().st_size > 256 * 1024:
-                continue
-            shutil.copy2(resolved, dst)
-            os.chmod(dst, 0o600)
-            hydrated.append(name)
-            excluded.append(name)
-        except OSError:
-            continue
-
-    # 3. Optional .worktreeinclude glob support (compatible with T3 Code / Cursor conventions)
-    inc_file = proj / ".worktreeinclude"
-    if inc_file.is_file() and not inc_file.is_symlink():
-        try:
-            raw_inc = inc_file.read_text(encoding="utf-8", errors="replace")[:16384]
-        except OSError:
-            raw_inc = ""
-        for line in raw_inc.splitlines():
-            pat = line.strip()
-            if not pat or pat.startswith("#") or pat.startswith("!") or ".." in pat or pat.startswith("/"):
-                continue
-            try:
-                matches = list(proj.glob(pat))[:40]
-            except (OSError, ValueError):
-                continue
-            for m in matches:
-                if m.is_symlink() or not m.is_file():
-                    continue
-                try:
-                    res_m = m.resolve()
-                    if not res_m.is_relative_to(proj) or res_m.stat().st_size > 1024 * 1024:
-                        continue
-                    rel = res_m.relative_to(proj)
-                    if ".git" in rel.parts:
-                        continue
-                    dst_m = wt_dir / rel
-                    if dst_m.exists() or dst_m.is_symlink():
-                        continue
-                    dst_m.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(res_m, dst_m)
-                    if dst_m.name == ".env" or dst_m.name.startswith(".env."):
-                        os.chmod(dst_m, 0o600)
-                    rel_str = rel.as_posix()
-                    hydrated.append(rel_str)
-                    excluded.append(rel_str)
-                except OSError:
-                    continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        resolved_parent = dst.parent.resolve(strict=True)
+        if resolved_parent != wt_dir and not resolved_parent.is_relative_to(wt_dir):
+            raise ValueError(f"目标父目录越界：{rel_str}")
+        shutil.copyfile(resolved_src, dst, follow_symlinks=False)
+        os.chmod(dst, 0o600)
+        hydrated.append(rel_str)
+        excluded.append(rel_str)
+        copied_files.append(rel_str)
 
     _ensure_local_git_excludes(wt_dir, excluded)
+    wt_gd = _gitdir_of(wt_dir)
+    if wt_gd is not None and copied_files:
+        try:
+            mf = wt_gd / INHERITED_MANIFEST
+            mf.write_text(json.dumps(copied_files, ensure_ascii=False), encoding="utf-8")
+            os.chmod(mf, 0o600)
+        except OSError:
+            pass
     return hydrated
 
 
@@ -172,13 +486,20 @@ def repo_info(path: Path | str) -> dict:
         return {"is_git": False, "managed": False, "top": "", "branch": "", "head": ""}
 
 
-def create_worktree(project_dir: Path | str, hub_root: Path | str, task_id: str, suffix: str = "") -> dict:
+def create_worktree(
+    project_dir: Path | str,
+    hub_root: Path | str,
+    task_id: str,
+    suffix: str = "",
+    inherit_files: list[str] | None = None,
+) -> dict:
     """Create an isolated git worktree under <hub_root>/worktrees/ without touching the user's main working tree.
 
     If project_dir is not yet a git repo, caller should call ensure_project_repo(project_dir) first.
     If project_dir is an existing git repo with 0 commits (unborn HEAD), creates an orphan worktree branch cleanly.
     """
     proj = Path(project_dir).resolve()
+    validated_inherit = validate_inherit_files(inherit_files, proj)
     wt_root = Path(hub_root).resolve() / "worktrees"
     wt_root.mkdir(parents=True, exist_ok=True)
     slug = f"{task_id[:10]}-{BRANCH_SAFE.sub('-', suffix).strip('-')}" if suffix else task_id[:12]
@@ -198,22 +519,31 @@ def create_worktree(project_dir: Path | str, hub_root: Path | str, task_id: str,
         r = run_git(proj, "worktree", "add", "-q", "-b", branch, str(wt_dir), info["head"], timeout=60)
         base_commit = info["head"]
     else:
+        exclude_sensitive_untracked(proj)
         r = run_git(proj, "worktree", "add", "-q", "--orphan", "-b", branch, str(wt_dir), timeout=60)
         base_commit = ""
         if r.returncode == 0:
-            # Copy untracked starter files from an unborn repo into the orphan worktree so agents see them
-            # (heavy dependency dirs and live .env* are handled safely right below by hydrate_worktree).
-            for item in proj.iterdir():
-                iname = item.name
-                if iname == ".git" or iname in HYDRATE_SYMLINK_DIRS or item.is_symlink():
+            # Copy only non-ignored, non-sensitive starter files from an unborn repo into the orphan worktree.
+            sensitive_untracked = untracked_sensitive_paths(proj)
+            ls_starter = run_git(proj, "ls-files", "--cached", "--others", "--exclude-standard", timeout=30)
+            for rel_raw in ls_starter.stdout.splitlines():
+                rel_s = rel_raw.strip()
+                if not rel_s or rel_s in sensitive_untracked:
                     continue
-                if (iname == ".env" or iname.startswith(".env.")) and iname.lower() not in ENV_TEMPLATE_NAMES:
+                parts = tuple(rel_s.split("/"))
+                if parts[0] in INHERIT_SKIP_DIRS or is_local_env_file(parts[-1]):
                     continue
-                dst = wt_dir / iname
-                if item.is_dir():
-                    shutil.copytree(item, dst, symlinks=False, dirs_exist_ok=True)
-                elif item.is_file():
-                    shutil.copy2(item, dst)
+                if _has_symlink_component(proj, parts, check_leaf=True):
+                    continue
+                src_item = proj.joinpath(*parts)
+                try:
+                    if not stat.S_ISREG(src_item.lstat().st_mode):
+                        continue
+                    dst_item = wt_dir.joinpath(*parts)
+                    dst_item.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_item, dst_item)
+                except OSError:
+                    continue
             run_git(wt_dir, "add", "-A", timeout=60)
             c = run_git(wt_dir, "commit", "-q", "--allow-empty", "-m", "[hub] 隔离工作区基线快照", timeout=60)
             if c.returncode == 0:
@@ -229,8 +559,24 @@ def create_worktree(project_dir: Path | str, hub_root: Path | str, task_id: str,
     if wt_gitdir.returncode == 0 and wt_gitdir.stdout.strip():
         (Path(wt_gitdir.stdout.strip()) / GIT_MARK).write_text("worktree managed by Agent Team Hub\n", encoding="utf-8")
 
-    hydrated = hydrate_worktree(proj, wt_dir)
-    hyd_txt = f"；已自动继承环境：{', '.join(hydrated[:6])}" + (" 等" if len(hydrated) > 6 else "") if hydrated else ""
+    try:
+        hydrated = hydrate_worktree(proj, wt_dir, inherit_files=validated_inherit)
+    except Exception:
+        cleanup_worktree(proj, wt_dir)
+        run_git(proj, "branch", "-D", branch, timeout=15)
+        raise
+
+    dep_set = set(HYDRATE_SYMLINK_DIRS)
+    hydrated_deps = [x for x in hydrated if x in dep_set]
+    inherited = [x for x in hydrated if x not in dep_set]
+    parts_note: list[str] = []
+    if hydrated_deps:
+        parts_note.append(f"已自动软链依赖：{', '.join(hydrated_deps)}")
+    if inherited:
+        parts_note.append(f"已按选择复制本地文件：{', '.join(inherited[:5])}" + (" 等" if len(inherited) > 5 else ""))
+    else:
+        parts_note.append("默认未复制 .env* 与本地私有文件")
+    hyd_txt = "；" + "；".join(parts_note)
     note = f"Git 隔离沙盒已开启（分支 {branch}{hyd_txt}）：AI 在独立工作区修改并自动存快照，不影响你主目录的当前文件，完成后可审阅 Diff 并一键合并"
     return {
         "worktree_dir": str(wt_dir),
@@ -238,6 +584,8 @@ def create_worktree(project_dir: Path | str, hub_root: Path | str, task_id: str,
         "base_commit": base_commit,
         "target_branch": info["branch"],
         "hydrated": hydrated,
+        "hydrated_deps": hydrated_deps,
+        "inherited_files": inherited,
         "note": note,
     }
 
@@ -265,6 +613,21 @@ def parse_numstat(numstat_out: str, status_out: str) -> list[dict]:
             "deletions": deletions,
         })
     return files
+
+
+def _strip_blocked_diff_sections(raw_diff: str, blocked: set[str]) -> str:
+    if not raw_diff:
+        return ""
+    kept: list[str] = []
+    skip = False
+    for line in raw_diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(.+?) b/(.+?)\s*$", line)
+            rel_p = m.group(2) if m else ""
+            skip = bool(rel_p and (rel_p in blocked or is_local_env_file(Path(rel_p).name)))
+        if not skip:
+            kept.append(line)
+    return "".join(kept)
 
 
 def inspect_git(project_dir: str, worktree_dir: str = "", base_commit: str = "",
@@ -314,12 +677,18 @@ def inspect_git(project_dir: str, worktree_dir: str = "", base_commit: str = "",
         numstat = namestat = raw_diff = ""
 
     # Also surface brand-new untracked files if working tree hasn't snapshotted them yet.
+    inherited_hidden = load_inherited_manifest(active)
+    if inherited_hidden:
+        _ensure_local_git_excludes(active, sorted(inherited_hidden))
     untracked = run_git(active, "ls-files", "--others", "--exclude-standard", timeout=15).stdout.splitlines()
-    files = parse_numstat(numstat, namestat)
+    files = [
+        f for f in parse_numstat(numstat, namestat)
+        if f["path"] not in inherited_hidden and not is_local_env_file(Path(f["path"]).name)
+    ]
     seen_paths = {f["path"] for f in files}
     extra_diffs = []
     for rel in untracked[:40]:
-        if rel in seen_paths:
+        if rel in seen_paths or rel in inherited_hidden or is_local_env_file(Path(rel).name):
             continue
         fp = active / rel
         if not fp.is_file() or fp.is_symlink() or fp.stat().st_size > 256 * 1024:
@@ -333,7 +702,7 @@ def inspect_git(project_dir: str, worktree_dir: str = "", base_commit: str = "",
         body = "\n".join("+" + l for l in lines[:400])
         extra_diffs.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{min(len(lines), 400)} @@\n{body}\n")
 
-    full_diff = raw_diff + ("\n" + "".join(extra_diffs) if extra_diffs else "")
+    full_diff = _strip_blocked_diff_sections(raw_diff, inherited_hidden) + ("\n" + "".join(extra_diffs) if extra_diffs else "")
     truncated = len(full_diff) > MAX_DIFF_CHARS
     if truncated:
         full_diff = full_diff[:MAX_DIFF_CHARS] + "\n\n... [Diff 超过 200 KB，后续内容已截断] ...\n"
@@ -389,6 +758,10 @@ def merge_worktree_into_project(project_dir: Path | str, worktree_dir: Path | st
         raise ValueError("隔离工作区状态异常")
 
     # Commit any uncommitted edits in the worktree first so nothing is left behind.
+    inh_wt = load_inherited_manifest(wt)
+    if inh_wt:
+        _ensure_local_git_excludes(wt, sorted(inh_wt))
+    exclude_sensitive_untracked(wt)
     run_git(wt, "add", "-A", timeout=60)
     run_git(wt, "commit", "-q", "-m", f"[hub] 合并前自动归档：{title[:60]}", timeout=60)
     wt_head = run_git(wt, "rev-parse", "HEAD", timeout=10).stdout.strip()
@@ -422,6 +795,10 @@ def create_pull_request(worktree_dir: Path | str, branch: str, title: str, body:
     gh = shutil.which("gh") or ("/opt/homebrew/bin/gh" if Path("/opt/homebrew/bin/gh").exists() else None)
     if not gh:
         raise ValueError("未找到 gh 命令，请先安装 GitHub CLI（brew install gh）")
+    inh_wt = load_inherited_manifest(wt)
+    if inh_wt:
+        _ensure_local_git_excludes(wt, sorted(inh_wt))
+    exclude_sensitive_untracked(wt)
     run_git(wt, "add", "-A", timeout=60)
     run_git(wt, "commit", "-q", "-m", f"[hub] PR 提交归档：{title[:60]}", timeout=60)
     push = run_git(wt, "push", "-u", "origin", branch, timeout=90)

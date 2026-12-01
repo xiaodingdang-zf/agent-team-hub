@@ -851,6 +851,7 @@ const api = async () => ({});
 const refresh = async () => {};
 let curLang = 'zh', launchpadEl = null, stepPanelEl = null, detailVersion = '', gitTaskId = 'tid', gitAgent = '', lastGitData = null, currentGitMock = null;
 const fetch = async () => ({ ok: true, json: async () => currentGitMock });
+const mountInheritPicker = () => ({ getSelected: () => [], setSelected() {}, reset() {}, sync() {}, render() {}, notify() {} });
 
 eval([
   sliceFn('isGitGateVerifiedPass'),

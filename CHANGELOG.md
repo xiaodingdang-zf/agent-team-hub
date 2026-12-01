@@ -1,5 +1,14 @@
 # 更新日志
 
+## 未发布
+
+- **🔒 Worktree 本地文件继承改为显式选择（默认行为变更）**：
+  - 新建 Worktree 默认**不再复制** `.env*` 或 `.worktreeinclude` 命中的本地文件；`node_modules` / `.venv` / `venv` / `vendor` / `.pnpm-store` 依赖目录软链保持不变。
+  - 确需本地配置时，在新建任务 / 复用配置 / 定时任务 / 交付落地台中按单次任务勾选具体相对路径（界面只显示路径，不读取或展示内容）；后端重新校验，拒绝符号链接、越界路径、通配符、`.git` 内文件与未选择文件。`.worktreeinclude` 只作候选提示，不能绕过勾选。
+  - 继承的文件以 `0600` 权限复制，写入本地 Git 排除表，并从 Diff、交付文件列表、在线预览、站点路由与无工具 AI 的文档上下文中屏蔽；平台自动快照会排除未跟踪的 `.env*` 与 `.worktreeinclude` 文件。
+  - 兼容性：SQLite 自动新增 `tasks.inherit_files` / `schedules.inherit_files`（默认 `[]`）；已存在的任务与 Worktree 不删除、不迁移。
+  - 说明：Worktree 隔离不等于 AI 子进程的文件系统权限隔离，此改动不能阻止同一系统账号下的工具读取其可访问的其他路径。
+
 ## v1.3.0 · 2026-12-01
 
 - **🚀 任务「交付落地台（Execution Launchpad）」闭环节点**：

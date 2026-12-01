@@ -163,17 +163,30 @@ def _classify_ext(path: Path) -> str:
     return "binary"
 
 
-def list_workspace_files(workspace_dir: str | Path, changed_paths: set[str] | None = None, limit: int = 250) -> list[dict]:
+def _is_sensitive_env_name(name: str) -> bool:
+    low = str(name or "").lower()
+    if low in ENV_PUBLIC_NAMES:
+        return False
+    return low == ".env" or low.startswith(".env.") or low == ".envrc" or low.startswith(".env_")
+
+
+def list_workspace_files(
+    workspace_dir: str | Path,
+    changed_paths: set[str] | None = None,
+    limit: int = 250,
+    blocked_paths: set[str] | None = None,
+) -> list[dict]:
     root = Path(workspace_dir).resolve()
     if not root.is_dir():
         return []
     changed = {unicodedata.normalize("NFC", p) for p in (changed_paths or set())}
+    blocked = {unicodedata.normalize("NFC", p.replace("\\", "/").lstrip("/")) for p in (blocked_paths or set())}
     items: list[dict] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and not d.startswith(".hub")]
         rel_dir = Path(dirpath).resolve().relative_to(root)
         for fn in sorted(filenames):
-            if fn == ".DS_Store" or ((fn == ".env" or fn.startswith(".env.")) and fn.lower() not in ENV_PUBLIC_NAMES):
+            if fn == ".DS_Store" or _is_sensitive_env_name(fn):
                 continue
             fp = Path(dirpath) / fn
             if fp.is_symlink():
@@ -185,7 +198,9 @@ def list_workspace_files(workspace_dir: str | Path, changed_paths: set[str] | No
                 st = resolved.stat()
             except OSError:
                 continue
-            rel = unicodedata.normalize("NFC", str(rel_dir / fn) if str(rel_dir) != "." else fn)
+            rel = unicodedata.normalize("NFC", (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn)
+            if rel in blocked:
+                continue
             items.append({
                 "path": rel,
                 "size": st.st_size,
@@ -202,7 +217,7 @@ def list_workspace_files(workspace_dir: str | Path, changed_paths: set[str] | No
     return items[:limit]
 
 
-def resolve_safe_file(workspace_dir: str | Path, rel_path: str) -> Path:
+def resolve_safe_file(workspace_dir: str | Path, rel_path: str, blocked_paths: set[str] | None = None) -> Path:
     root = Path(workspace_dir).resolve()
     rel = str(rel_path or "").strip().lstrip("/")
     if not rel or "\x00" in rel:
@@ -212,15 +227,18 @@ def resolve_safe_file(workspace_dir: str | Path, rel_path: str) -> Path:
         raise ValueError("禁止访问工作区以外的路径")
     if target.is_symlink() or not target.is_file():
         raise ValueError("文件不存在")
-    if any(part in SKIP_DIRS for part in target.relative_to(root).parts):
+    rel_parts = target.relative_to(root).parts
+    if any(part in SKIP_DIRS for part in rel_parts):
         raise ValueError("该系统目录不支持预览")
-    if (target.name == ".env" or target.name.startswith(".env.")) and target.name.lower() not in ENV_PUBLIC_NAMES:
-        raise ValueError("敏感环境配置文件不支持在线预览")
+    rel_norm = unicodedata.normalize("NFC", "/".join(rel_parts))
+    blocked = {unicodedata.normalize("NFC", p.replace("\\", "/").lstrip("/")) for p in (blocked_paths or set())}
+    if _is_sensitive_env_name(target.name) or rel_norm in blocked:
+        raise ValueError("敏感环境或本地继承配置文件不支持在线预览")
     return target
 
 
-def read_workspace_preview(workspace_dir: str | Path, rel_path: str) -> dict:
-    fp = resolve_safe_file(workspace_dir, rel_path)
+def read_workspace_preview(workspace_dir: str | Path, rel_path: str, blocked_paths: set[str] | None = None) -> dict:
+    fp = resolve_safe_file(workspace_dir, rel_path, blocked_paths=blocked_paths)
     st = fp.stat()
     kind = _classify_ext(fp)
     if kind == "image":
