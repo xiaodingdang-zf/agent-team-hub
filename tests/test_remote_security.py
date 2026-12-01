@@ -401,6 +401,92 @@ class RemoteSecurityTests(unittest.TestCase):
         )
         self.assertEqual(self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": cookie_dev3})[0], 403)
 
+    def test_checkpoint_c_sse_immediate_disconnect_on_revoke_rotate_and_listener_shutdown(self):
+        st, _, raw = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": 0}),
+        )
+        self.assertEqual(st, 200)
+        rport = json.loads(raw)["port"]
+
+        def open_paired_sse():
+            p = self.hub._ensure_pairing_credential(refresh=True)
+            with self.hub.lock:
+                self.hub._pair_rate.clear()
+            sc, hdrs, _ = self._http(
+                rport,
+                "POST",
+                "/api/remote/pair",
+                headers={
+                    "Host": f"100.64.0.9:{rport}",
+                    "Origin": f"http://100.64.0.9:{rport}",
+                    "Content-Type": "application/json",
+                    "X-ATH-Requested-With": "web",
+                },
+                body=json.dumps({"code": p["code_display"]}),
+            )
+            self.assertEqual(sc, 200)
+            ck = hdrs["set-cookie"].split(";", 1)[0]
+            raw_tok = ck.split("=", 1)[1]
+            pub_id = json.loads(self._http(self.lport, "GET", "/api/remote")[2])["sessions"][0]["id"]
+
+            conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=3)
+            conn.request("GET", "/api/events", headers={"Host": f"100.64.0.9:{rport}", "Cookie": ck})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            first = resp.fp.readline().decode("utf-8", errors="replace").strip()
+            self.assertEqual(first, ": connected")
+            return conn, resp, ck, raw_tok, pub_id
+
+        # Case 1: Single-device revoke closes open SSE in < 1s and leaks ZERO post-revoke events
+        conn1, resp1, _, _, pub_id1 = open_paired_sse()
+        t0 = time.monotonic()
+        self.hub.revoke_remote_session(pub_id1)
+        self.hub._emit_event("stream", {"mid": "m_sec_1", "text": "POST_REVOKE_SECRET_1"})
+        rest1 = resp1.read().decode("utf-8", errors="replace")
+        dt1 = time.monotonic() - t0
+        conn1.close()
+        self.assertLess(dt1, 1.0, f"SSE took {dt1:.3f}s to close after single-session revoke")
+        self.assertNotIn("POST_REVOKE_SECRET_1", rest1)
+
+        # Case 2: Revoke-all / rotate closes open SSE in < 1s and leaks ZERO post-rotate events
+        conn2, resp2, _, _, _ = open_paired_sse()
+        t0 = time.monotonic()
+        self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": rport, "revoke_all": True}),
+        )
+        self.hub._emit_event("stream", {"mid": "m_sec_2", "text": "POST_ROTATE_SECRET_2"})
+        rest2 = resp2.read().decode("utf-8", errors="replace")
+        dt2 = time.monotonic() - t0
+        conn2.close()
+        self.assertLess(dt2, 1.0, f"SSE took {dt2:.3f}s to close after revoke_all")
+        self.assertNotIn("POST_ROTATE_SECRET_2", rest2)
+
+        # Case 3: Disabling remote listener while an SSE client is actively waiting does NOT block shutdown (< 1s)
+        conn3, resp3, _, _, _ = open_paired_sse()
+        t0 = time.monotonic()
+        sc_off, _, _ = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": False, "port": rport}),
+        )
+        dt_off = time.monotonic() - t0
+        self.assertEqual(sc_off, 200)
+        self.assertLess(dt_off, 1.0, f"Disabling remote listener blocked for {dt_off:.3f}s on open SSE")
+        self.hub._emit_event("stream", {"mid": "m_sec_3", "text": "POST_SHUTDOWN_SECRET_3"})
+        rest3 = resp3.read().decode("utf-8", errors="replace")
+        conn3.close()
+        self.assertNotIn("POST_SHUTDOWN_SECRET_3", rest3)
+
 
 if __name__ == "__main__":
     unittest.main()

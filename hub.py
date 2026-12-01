@@ -4428,6 +4428,10 @@ class Hub:
                 return False
             return True
 
+    def _wake_sse_waiters(self) -> None:
+        with self._event_cond:
+            self._event_cond.notify_all()
+
     def logout_remote_session(self, raw_sess: str) -> bool:
         if not raw_sess:
             return False
@@ -4440,6 +4444,8 @@ class Hub:
                     removed = True
             if removed:
                 self._persist_remote_sessions()
+        if removed:
+            self._wake_sse_waiters()
         return removed
 
     def revoke_remote_session(self, public_id: str) -> bool:
@@ -4454,6 +4460,8 @@ class Hub:
                     removed = True
             if removed:
                 self._persist_remote_sessions()
+        if removed:
+            self._wake_sse_waiters()
         return removed
 
     def revoke_all_remote_sessions(self) -> int:
@@ -4462,6 +4470,7 @@ class Hub:
             self._remote_sessions.clear()
             self._pair_state = None
             self._persist_remote_sessions()
+        self._wake_sse_waiters()
         return n
 
     def list_remote_sessions_public(self) -> list[dict]:
@@ -4525,26 +4534,33 @@ class Hub:
             return 200, {"ok": True}, raw_sess
 
     def _sync_remote_server(self, enabled: bool, port: int, rotate: bool = False) -> int:
+        old_to_stop = None
         with self.lock:
             if not enabled:
                 self._pair_state = None
-                if self._remote_server is not None:
-                    srv = self._remote_server
-                    self._remote_server = None
-                    self._remote_port_bound = 0
-                    threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
-                return 0
-            if rotate:
-                self.revoke_all_remote_sessions()
+                old_to_stop = self._remote_server
+                self._remote_server = None
+                self._remote_port_bound = 0
+        if not enabled:
+            self._wake_sse_waiters()
+            if old_to_stop is not None:
+                old_to_stop.shutdown()
+                old_to_stop.server_close()
+            return 0
+        if rotate:
+            self.revoke_all_remote_sessions()
+        with self.lock:
             self._ensure_pairing_credential(refresh=rotate)
             if self._remote_server is not None and (port == 0 or self._remote_port_bound == port):
                 return self._remote_port_bound
-            if self._remote_server is not None:
-                old = self._remote_server
-                self._remote_server = None
-                self._remote_port_bound = 0
-                old.shutdown()
-                old.server_close()
+            old_to_stop = self._remote_server
+            self._remote_server = None
+            self._remote_port_bound = 0
+        if old_to_stop is not None:
+            self._wake_sse_waiters()
+            old_to_stop.shutdown()
+            old_to_stop.server_close()
+        with self.lock:
             remote_cls = type("RemoteHandler", (Handler,), {"hub": self, "remote_token": None, "remote_bearer_hash": None, "_remote_listener": True})
             try:
                 srv = ThreadingHTTPServer(("127.0.0.1" if os.environ.get("HUB_REMOTE_LOOPBACK") == "1" else "0.0.0.0", port), remote_cls)
@@ -4553,7 +4569,7 @@ class Hub:
             actual_port = srv.server_port
             self._remote_server = srv
             self._remote_port_bound = actual_port
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, name="remote-companion", daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, name="remote-companion", daemon=True).start()
             return actual_port
 
     def remote_status(self, preferred_target: str = "", refresh_pair: bool = False) -> dict:
@@ -4906,17 +4922,16 @@ class Hub:
 
     def close(self):
         self.stop_event.set()
-        if self._remote_server is not None:
-            srv = self._remote_server
-            self._remote_server = None
-            self._remote_port_bound = 0
+        srv = self._remote_server
+        self._remote_server = None
+        self._remote_port_bound = 0
+        self._wake_sse_waiters()
+        if srv is not None:
             try:
                 srv.shutdown()
                 srv.server_close()
             except Exception:
                 pass
-        with self._event_cond:
-            self._event_cond.notify_all()
         if self.thread: self.thread.join(timeout=3)
         with self.lock:
             for row in self.db.execute("SELECT pid FROM messages WHERE status='running' AND pid IS NOT NULL"):
@@ -5209,6 +5224,26 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _serve_sse(self):
+        is_local_sse = self._is_local()
+        auth_kind, auth_digest = ("", "") if is_local_sse else self._remote_auth_kind(touch=False)
+
+        def sse_still_valid() -> bool:
+            if self.hub.stop_event.is_set():
+                return False
+            if is_local_sse:
+                return True
+            if not self._remote_listener_active():
+                return False
+            if auth_kind == "cookie":
+                return self.hub._has_session_hash(auth_digest)
+            if auth_kind == "bearer":
+                cur_bh = self._active_bearer_hash()
+                return bool(cur_bh and auth_digest and hmac.compare_digest(cur_bh, auth_digest))
+            return False
+
+        if not sse_still_valid():
+            return self._send(403, {"error": "Session expired or revoked"})
+
         self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -5221,21 +5256,27 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(b": connected\n\n")
             self.wfile.flush()
-            while not self.hub.stop_event.is_set():
+            while sse_still_valid():
                 batch = []
                 with self.hub._event_cond:
+                    if not sse_still_valid():
+                        break
                     if not self.hub._event_buf or self.hub._event_buf[-1][0] <= cursor:
                         self.hub._event_cond.wait(timeout=15.0)
+                    if not sse_still_valid():
+                        break
                     batch = [(seq, kind, payload) for seq, kind, payload in self.hub._event_buf if seq > cursor]
                     if batch:
                         cursor = batch[-1][0]
-                if self.hub.stop_event.is_set():
+                if not sse_still_valid():
                     break
                 if not batch:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     continue
                 for seq, kind, payload in batch:
+                    if not sse_still_valid():
+                        return
                     msg = f"id: {seq}\nevent: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     self.wfile.write(msg.encode("utf-8"))
                 self.wfile.flush()
