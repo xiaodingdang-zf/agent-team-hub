@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -723,6 +726,237 @@ class Phase1CorrectnessTests(unittest.TestCase):
             self.assertEqual(t2_done["status"], "done")
             self.assertEqual(t2_done["merge_status"], "merged_unverified")
             self.assertEqual(json.loads(t2_done["arena_meta"])["winner"], "codex")
+        finally:
+            hub.close()
+
+    # 11. UI 状态文案回归：覆盖「未配置、通过、过期、人工放行」（含合并前/后 & 中英文），严禁未配门禁误报“验收通过/合格交付”
+    def test_11_ui_status_copy_never_claims_verified_when_gate_unconfigured_across_all_4_states(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+        hub = self._make_hub("h11", ("codex",))
+        hub.adapters["codex"].run = lambda p, w, **kw: (
+            (kw["project_dir"] / "mod.py").write_text("VAL = 1\n", encoding="utf-8"),
+            Result("done", "已完成修改", "", 0.02),
+        )[1]
+        try:
+            def mk_proj(name: str) -> Path:
+                p = self.dev_root / name
+                p.mkdir()
+                (p / "mod.py").write_text("VAL = 0\n", encoding="utf-8")
+                return p
+
+            # 1) 未配置门禁（合并前 & 合并后）
+            tid_unconf = hub.create_task("无门禁Worktree", "改 VAL=1", ["codex"], "pipeline", project_dir=str(mk_proj("p_unconf")), use_worktree=True, verify_cmd="")
+            self._drain(hub, tid_unconf)
+            snap_unconf_pre = hub.snapshot(tid_unconf)
+            git_unconf_pre = hub.task_git(tid_unconf)
+            self.assertFalse(git_unconf_pre["verify_gate"]["configured"])
+            hub.task_git_action(tid_unconf, {"action": "merge"})
+            snap_unconf_post = hub.snapshot(tid_unconf)
+            git_unconf_post = hub.task_git(tid_unconf)
+            self.assertFalse(git_unconf_post["verify_gate"]["configured"])
+
+            # 2) 配置门禁且通过（合并前 & 合并后）
+            ok_cmd = f"{sys.executable} -c 'import mod; assert mod.VAL == 1'"
+            tid_pass = hub.create_task("门禁通过Worktree", "改 VAL=1", ["codex"], "pipeline", project_dir=str(mk_proj("p_pass")), use_worktree=True, verify_cmd=ok_cmd)
+            self._drain(hub, tid_pass)
+            snap_pass_pre = hub.snapshot(tid_pass)
+            git_pass_pre = hub.task_git(tid_pass)
+            self.assertTrue(git_pass_pre["verify_gate"]["passed"])
+            hub.task_git_action(tid_pass, {"action": "merge"})
+            snap_pass_post = hub.snapshot(tid_pass)
+            git_pass_post = hub.task_git(tid_pass)
+            self.assertTrue(git_pass_post["verify_gate"]["passed"])
+
+            # 3) 验收已过期（通过后手工改动工作区文件）
+            tid_stale = hub.create_task("门禁过期Worktree", "改 VAL=1", ["codex"], "pipeline", project_dir=str(mk_proj("p_stale")), use_worktree=True, verify_cmd=ok_cmd)
+            self._drain(hub, tid_stale)
+            wt_stale = Path(self._task(hub, tid_stale)["worktree_dir"])
+            (wt_stale / "mod.py").write_text("VAL = 999\n", encoding="utf-8")
+            snap_stale = hub.snapshot(tid_stale)
+            git_stale = hub.task_git(tid_stale)
+            self.assertTrue(git_stale["verify_gate"]["stale"])
+
+            # 4) 人工放行（未合并 & 强行合并后）
+            fail_cmd = f"{sys.executable} -c 'import sys; sys.exit(7)'"
+            tid_ov = hub.create_task("人工放行Worktree", "改 VAL=1", ["codex"], "pipeline", project_dir=str(mk_proj("p_ov")), use_worktree=True, verify_cmd=fail_cmd)
+            self._drain(hub, tid_ov)
+            hub.step_action(tid_ov, "force_pass", "离线环境人工放行")
+            snap_ov_pre = hub.snapshot(tid_ov)
+            git_ov_pre = hub.task_git(tid_ov)
+            hub.task_git_action(tid_ov, {"action": "merge", "force": True, "reason": "确认离线强行合并"})
+            snap_ov_post = hub.snapshot(tid_ov)
+            git_ov_post = hub.task_git(tid_ov)
+
+            cases = {
+                "unconf_pre": {"task": next(t for t in snap_unconf_pre["tasks"] if t["id"] == tid_unconf), "messages": snap_unconf_pre["messages"], "git": git_unconf_pre},
+                "unconf_post": {"task": next(t for t in snap_unconf_post["tasks"] if t["id"] == tid_unconf), "messages": snap_unconf_post["messages"], "git": git_unconf_post},
+                "pass_pre": {"task": next(t for t in snap_pass_pre["tasks"] if t["id"] == tid_pass), "messages": snap_pass_pre["messages"], "git": git_pass_pre},
+                "pass_post": {"task": next(t for t in snap_pass_post["tasks"] if t["id"] == tid_pass), "messages": snap_pass_post["messages"], "git": git_pass_post},
+                "stale": {"task": next(t for t in snap_stale["tasks"] if t["id"] == tid_stale), "messages": snap_stale["messages"], "git": git_stale},
+                "ov_pre": {"task": next(t for t in snap_ov_pre["tasks"] if t["id"] == tid_ov), "messages": snap_ov_pre["messages"], "git": git_ov_pre},
+                "ov_post": {"task": next(t for t in snap_ov_post["tasks"] if t["id"] == tid_ov), "messages": snap_ov_post["messages"], "git": git_ov_post},
+            }
+
+            html_path = Path(__file__).resolve().parents[1] / "static" / "index.html"
+            html_src = html_path.read_text(encoding="utf-8")
+            script_src = re.findall(r"<script>(.*)</script>", html_src, re.S)[-1]
+
+            # Extract the real production UI functions from static/index.html and run them in Node across zh & en
+            harness = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const src = fs.readFileSync(process.argv[3], 'utf8');
+function sliceFn(name) {
+  const start = src.indexOf('function ' + name + '(');
+  const asyncStart = src.indexOf('async function ' + name + '(');
+  const pos = asyncStart >= 0 && (start < 0 || asyncStart < start) ? asyncStart : start;
+  if (pos < 0) throw new Error('Missing fn ' + name);
+  let depth = 0, i = src.indexOf('{', pos), inStr = '', esc = false;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === "'" || ch === '"' || ch === '`') { inStr = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return src.slice(pos, i + 1); }
+  }
+  throw new Error('Unclosed fn ' + name);
+}
+function mkEl(tag='div', text='', cls='') {
+  return {
+    tag, textContent: String(text || ''), className: cls || '', hidden: false, disabled: false, value: '',
+    style: {}, dataset: {}, children: [],
+    setAttribute() {}, addEventListener() {}, scrollIntoView() {}, focus() {},
+    append(...xs) { for (const x of xs) if (x != null) this.children.push(typeof x === 'string' ? mkEl('#text', x) : x); },
+    replaceChildren(...xs) { this.children = []; this.append(...xs); },
+    querySelectorAll() { return []; },
+    fullText() { return [this.textContent, ...this.children.map(c => c.fullText ? c.fullText() : String(c.textContent || ''))].filter(Boolean).join(' '); }
+  };
+}
+const els = {};
+const $ = id => (els[id] || (els[id] = mkEl('div')));
+const document = { createElement: t => mkEl(t), createTextNode: t => mkEl('#text', t) };
+const node = (tag, text, cls) => mkEl(tag, text, cls);
+const badge = st => mkEl('span', st, 'status-pill');
+const dn = x => x;
+const esc = s => String(s || '');
+const arenaOf = t => JSON.parse(t.arena_meta || '{}');
+const planOf = t => (JSON.parse(t.plan || '{}').subtasks || []);
+const renderDiffView = () => {};
+const openFilesDialog = () => {};
+const openGitReview = () => {};
+const openDirPicker = () => {};
+const api = async () => ({});
+const refresh = async () => {};
+let curLang = 'zh', launchpadEl = null, stepPanelEl = null, detailVersion = '', gitTaskId = 'tid', gitAgent = '', lastGitData = null, currentGitMock = null;
+const fetch = async () => ({ ok: true, json: async () => currentGitMock });
+
+eval([
+  sliceFn('isGitGateVerifiedPass'),
+  sliceFn('isTaskGateVerifiedPass'),
+  sliceFn('taskHasUnpassedGate'),
+  sliceFn('renderTaskStatusBanner'),
+  sliceFn('launchpadPanel'),
+  sliceFn('loadGitReview'),
+].join('\n'));
+
+function detailMergePillText(t) {
+  const vPass = isTaskGateVerifiedPass(t);
+  if (t.merge_status === 'merged') return vPass ? (curLang === 'en' ? '✓ Verified & Merged' : '✓ 合格交付已合并') : (curLang === 'en' ? '✓ Merged (No Auto-Check)' : '✓ 已合并（未配置自动验收）');
+  if (t.merge_status === 'merged_unverified') return curLang === 'en' ? '⚠️ Merged (Manual Override)' : '⚠️ 已人工放行合并（未验证）';
+  return '';
+}
+
+(async () => {
+  const out = {};
+  for (const [k, item] of Object.entries(payload)) {
+    out[k] = {};
+    for (const lang of ['zh', 'en']) {
+      curLang = lang; launchpadEl = null; currentGitMock = item.git;
+      for (const key of Object.keys(els)) delete els[key];
+      renderTaskStatusBanner(item.task, { messages: item.messages });
+      const lp = launchpadPanel(item.task, { messages: item.messages });
+      await loadGitReview();
+      out[k][lang] = {
+        bannerClass: $('taskStatusBanner').className,
+        bannerText: $('taskStatusBanner').fullText(),
+        mergePill: detailMergePillText(item.task),
+        lpText: lp.fullText(),
+        gitBarText: $('gitSummaryBar').fullText(),
+        gitNoteText: $('gitActionNote').fullText(),
+        gitMergeBtn: $('gitMergeBtn').hidden ? '' : $('gitMergeBtn').textContent,
+        gitForceBtn: $('gitForceMergeBtn').hidden ? '' : $('gitForceMergeBtn').textContent,
+      };
+    }
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                data_f = td_p / "cases.json"
+                src_f = td_p / "script.js"
+                run_f = td_p / "harness.js"
+                data_f.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+                src_f.write_text(script_src, encoding="utf-8")
+                run_f.write_text(harness, encoding="utf-8")
+                proc = subprocess.run([node_bin, str(run_f), str(data_f), str(src_f)], capture_output=True, text=True, check=True, timeout=20)
+                rendered = json.loads(proc.stdout)
+
+            # Forbidden false-positive verified strings whenever gate is NOT configured+passed+fresh
+            forbidden_zh = ("验收通过", "门禁通过", "合格交付", "合格已合并")
+            forbidden_en = ("Verified", "Auto-check passed", "Merged Cleanly")
+
+            for key in ("unconf_pre", "unconf_post", "stale", "ov_pre", "ov_post"):
+                zh_all = " | ".join(rendered[key]["zh"].values())
+                en_all = " | ".join(rendered[key]["en"].values())
+                for bad in forbidden_zh:
+                    self.assertNotIn(bad, zh_all, f"{key} zh falsely claimed '{bad}': {zh_all}")
+                for bad in forbidden_en:
+                    self.assertNotIn(bad, en_all, f"{key} en falsely claimed '{bad}': {en_all}")
+
+            # 1) Unconfigured gate assertions (zh + en, pre-merge & post-merge)
+            self.assertIn("tone-neutral", rendered["unconf_pre"]["zh"]["bannerClass"])
+            self.assertIn("待审阅合并（未配置自动验收）", rendered["unconf_pre"]["zh"]["bannerText"])
+            self.assertIn("未配置自动验收", rendered["unconf_pre"]["zh"]["gitBarText"])
+            self.assertIn("未配置自动验收", rendered["unconf_pre"]["zh"]["gitMergeBtn"])
+            self.assertIn("Ready to Review & Merge", rendered["unconf_pre"]["en"]["bannerText"])
+            self.assertIn("No Auto-Check Configured", rendered["unconf_pre"]["en"]["gitBarText"])
+            self.assertIn("Merge (No Auto-Check)", rendered["unconf_pre"]["en"]["gitMergeBtn"])
+
+            self.assertIn("已合并（未配置自动验收）", rendered["unconf_post"]["zh"]["bannerText"])
+            self.assertEqual(rendered["unconf_post"]["zh"]["mergePill"], "✓ 已合并（未配置自动验收）")
+            self.assertIn("已合并（未配置自动验收）", rendered["unconf_post"]["zh"]["gitBarText"])
+            self.assertIn("Merged (No Auto-Check)", rendered["unconf_post"]["en"]["bannerText"])
+            self.assertEqual(rendered["unconf_post"]["en"]["mergePill"], "✓ Merged (No Auto-Check)")
+            self.assertIn("Merged (No Auto-Check)", rendered["unconf_post"]["en"]["gitBarText"])
+
+            # 2) Configured & passed gate assertions (zh + en, pre-merge & post-merge)
+            self.assertIn("tone-pass", rendered["pass_pre"]["zh"]["bannerClass"])
+            self.assertIn("验收通过 · 合格待交付", rendered["pass_pre"]["zh"]["bannerText"])
+            self.assertIn("门禁通过", rendered["pass_pre"]["zh"]["gitBarText"])
+            self.assertIn("Verified · Ready to Merge", rendered["pass_pre"]["en"]["bannerText"])
+            self.assertIn("Auto-check passed", rendered["pass_pre"]["en"]["gitBarText"])
+
+            self.assertIn("合格交付 · 已合并", rendered["pass_post"]["zh"]["bannerText"])
+            self.assertEqual(rendered["pass_post"]["zh"]["mergePill"], "✓ 合格交付已合并")
+            self.assertIn("合格已合并", rendered["pass_post"]["zh"]["gitBarText"])
+            self.assertIn("Verified · Merged", rendered["pass_post"]["en"]["bannerText"])
+            self.assertEqual(rendered["pass_post"]["en"]["mergePill"], "✓ Verified & Merged")
+            self.assertIn("Verified & Merged", rendered["pass_post"]["en"]["gitBarText"])
+
+            # 3) Stale gate assertions
+            self.assertIn("tone-stale", rendered["stale"]["zh"]["bannerClass"])
+            self.assertIn("验收已过期", rendered["stale"]["zh"]["bannerText"])
+            self.assertIn("Verification Stale", rendered["stale"]["en"]["bannerText"])
+
+            # 4) Manual override assertions
+            self.assertIn("tone-override", rendered["ov_pre"]["zh"]["bannerClass"])
+            self.assertIn("人工放行 · 门禁未过", rendered["ov_pre"]["zh"]["bannerText"])
+            self.assertIn("Manual Override (Unverified)", rendered["ov_pre"]["en"]["bannerText"])
+            self.assertIn("人工放行合并（未验证）", rendered["ov_post"]["zh"]["bannerText"])
+            self.assertIn("Merged (Manual Override · Unverified)", rendered["ov_post"]["en"]["bannerText"])
         finally:
             hub.close()
 
