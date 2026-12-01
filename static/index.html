@@ -542,7 +542,11 @@ function taskStateLabel(t){
   if(t.status!=='waiting_user')return t.status;
   if(t.pending_kind==='verify_failed')return curLang==='en'?'⚠️ Gate Failed':'⚠️ 验收失败 · 待处理';
   if(t.pending_kind==='question')return curLang==='en'?'AI Asking':'AI 在提问';
-  if(t.pending_kind==='arena'){const am=arenaOf(t);return am.no_qualified?(curLang==='en'?'⚠️ No Qualified':'⚠️ 竞技场 · 暂无合格'):(curLang==='en'?'Arena Pick':'竞技场等选优')}
+  if(t.pending_kind==='arena'){
+    const am=arenaOf(t),hasGate=!!(t.verify_cmd||'').trim();
+    if(am.no_qualified)return hasGate?(curLang==='en'?'⚠️ No Qualified':'⚠️ 竞技场 · 暂无合格'):(curLang==='en'?'⚠️ No Adoptable':'⚠️ 竞技场 · 暂无可采纳');
+    return curLang==='en'?'Arena Pick':'竞技场等选优';
+  }
   return curLang==='en'?'Awaiting Approval':'等你确认';
 }
 function renderTasks(){if(!state)return;const q=taskQuery.toLowerCase(),nonChat=state.tasks.filter(x=>x.mode!=='discuss'),archCnt=nonChat.filter(x=>x.archived).length;$('taskArchivedPill').textContent=(curLang==='en'?'🗄️ Archived':'🗄️ 已归档')+(archCnt?' ('+archCnt+')':'');const list=nonChat.filter(x=>{if(taskFilter==='archived'){if(!x.archived)return false}else if(x.archived)return false;if(taskFilter==='waiting_user'&&x.status!=='waiting_user')return false;if(taskFilter==='running'&&!['queued','running'].includes(x.status))return false;if(taskFilter==='done'&&x.status!=='done')return false;if(q&&!x.title.toLowerCase().includes(q)&&!x.goal.toLowerCase().includes(q)&&!(x.id in searchHits))return false;return true});const rows=[];for(const t of list){const row=node('button','','task-item'+(selected===t.id?' selected':''));row.type='button';row.setAttribute('aria-label','查看任务 '+t.title);const title=node('span','','task-title'),am=autoOf(t),pIcon=t.mode==='arena'?'⚔️ ':(t.mode==='auto'||am.requested?'🤖 ':'');title.append(node('span','','dot '+t.status),node('span',pIcon+(am.level?'['+am.level+'] ':'')+t.title));const meta=node('span','','task-meta');meta.append(node('span',taskStateLabel(t),'state-text '+t.status),node('span',elapsed(t)+' · '+t.initiator));if(!['running','queued'].includes(t.status)){const ab=node('span',t.archived?'还原':'归档','row-arch');ab.title=t.archived?'移出归档，恢复到任务列表':'归档隐藏此任务';ab.onclick=ev=>{ev.stopPropagation();toggleArchiveItem(t)};meta.append(ab)}row.append(title,meta);if(q&&searchHits[t.id])row.append(node('span','🔎 '+searchHits[t.id],'search-snip'));row.onclick=()=>{selected=t.id;detailVersion='';setMobilePane('stream');renderTasks();loadDetail()};rows.push(row)}$('tasks').replaceChildren(...(rows.length?rows:[node('div',taskFilter==='archived'?'暂无已归档的任务':'没有匹配的任务','empty')]))}
@@ -550,20 +554,50 @@ function disclosure(label,value,error){const details=node('details','',error?'er
 function arenaOf(t){try{return JSON.parse(t.arena_meta||'{}')||{}}catch(e){return{}}}
 function autoOf(t){try{return JSON.parse(t.auto_meta||'{}')||{}}catch(e){return{}}}
 function autoPanel(t){const am=autoOf(t);if(!am.requested)return null;const box=node('section','','auto-panel'),top=node('div','','auto-panel-top');if(!am.routed){top.append(node('span','🤖 智能自评中','lvl-badge lvl-L3'),node('strong','正在由 '+dn(am.router||t.leader)+' 评估任务复杂等级与组建串并联模型结构…'));box.append(top);return box}const stratMap={single:'单兵直出',pipeline:'串行流水线',dag:'串并联混合 DAG + 验收',arena:'多路隔离并行比稿 PK'},lvl=am.level||'L1',ags=(am.selected_agents||JSON.parse(t.agents||'[]')).map(dn);top.append(node('span','🤖 智能自组队 · '+lvl+' '+(stratMap[am.strategy]||am.strategy),'lvl-badge lvl-'+lvl),node('span','调度官：'+dn(am.router||t.leader),'char-cnt'),node('span','入选阵容：'+(am.strategy==='arena'?ags.join(' ⚡ '):(am.strategy==='pipeline'?ags.join(' → '):ags.join('、')))+(am.leader&&am.strategy==='dag'?'（组长 '+dn(am.leader)+'）':''),'char-cnt'));box.append(top);if(am.reason)box.append(node('div','评估依据：'+am.reason,'auto-reason'));return box}
+const ARENA_UNFINISHED_STATES=['failed','cancelled','timeout','needs_login','running','queued'];
+function arenaStateSummary(t){
+  const meta=arenaOf(t),contenders=meta.contenders||[],slots=meta.slots||{},ags=t.arena_gates||{},execMap=t.arena_exec_ok||{},hasGate=!!(t.verify_cmd||'').trim();
+  const isExecOk=c=>{const s=slots[c]||{};if(c in execMap)return !!execMap[c];return ['done','verify_failed','verify_stale'].includes(s.status)};
+  const execDone=contenders.filter(c=>isExecOk(c)&&(hasGate||(slots[c]||{}).status==='done'));
+  const knownUnfinished=contenders.filter(c=>{const s=slots[c]||{};return (c in execMap&&!execMap[c])||ARENA_UNFINISHED_STATES.includes(s.status)});
+  const execFailed=contenders.filter(c=>!execDone.includes(c)&&((c in execMap&&!execMap[c])||ARENA_UNFINISHED_STATES.includes((slots[c]||{}).status)));
+  const qualified=contenders.filter(c=>{
+    const s=slots[c]||{},g=ags[c];
+    if(!isExecOk(c)||s.status!=='done')return false;
+    if(!hasGate)return true;
+    if(g&&g.configured)return !!g.passed&&!g.stale;
+    return !!(s.verify&&s.verify.passed);
+  });
+  const gateBlockedDone=hasGate?contenders.filter(c=>!qualified.includes(c)&&isExecOk(c)):[];
+  const anyStale=hasGate&&gateBlockedDone.some(c=>ags[c]&&ags[c].stale);
+  return {meta,contenders,slots,ags,hasGate,isExecOk,execDone,knownUnfinished,execFailed,qualified,gateBlockedDone,anyStale};
+}
 function arenaPanel(t){
-  const meta=arenaOf(t),contenders=meta.contenders||[],slots=meta.slots||{},hasGate=!!(t.verify_cmd||'').trim(),box=node('section','','plan-panel'),head=node('div','','step-head');
-  let subTxt=(curLang==='en'?'Judge: ':'裁判：')+dn(meta.judge||t.leader);
+  const {meta,contenders,slots,hasGate,execDone,knownUnfinished}=arenaStateSummary(t),en=curLang==='en',box=node('section','','plan-panel'),head=node('div','','step-head');
+  let subTxt=(en?'Judge: ':'裁判：')+dn(meta.judge||t.leader);
   if(meta.winner){
-    const diffTag=meta.user_overrode_ai?('（不同于 AI 推荐 ['+(meta.ai_recommended||'无')+']，以人工拍板为准）'):'（与裁判 AI 推荐一致）';
-    subTxt+=' · 🏆 已采纳：'+dn(meta.winner)+diffTag+(meta.manual_override?' · ⚠️ 人工放行':'');
+    const diffTag=meta.user_overrode_ai?(en?(' (Overrode AI pick ['+(meta.ai_recommended||'none')+'])'):('（不同于 AI 推荐 ['+(meta.ai_recommended||'无')+']，以人工拍板为准）')):(en?' (Matched AI pick)':'（与裁判 AI 推荐一致）');
+    subTxt+=(en?' · 🏆 Adopted: ':' · 🏆 已采纳：')+dn(meta.winner)+diffTag+(meta.manual_override?(en?' · ⚠️ Manual Override':' · ⚠️ 人工放行'):'');
   }else if(meta.no_qualified){
-    subTxt+=hasGate?(curLang==='en'?' · ⚠️ No qualified contender (all failed auto-verification)':' · ⚠️ 暂无合格方案（全部参赛方案均未通过验收门禁）'):(curLang==='en'?' · ⚠️ No completed contender available':' · ⚠️ 暂无可采纳方案（全部参赛 AI 均未完成执行）');
+    if(hasGate){
+      subTxt+=en?' · ⚠️ No qualified contender (all failed auto-verification or judge check)':' · ⚠️ 暂无合格方案（未通过自动验收门禁或裁判评审）';
+    }else if(execDone.length>0&&knownUnfinished.length>0){
+      subTxt+=en?' · ⚠️ No adoptable solution (some contenders unfinished; Judge recommended none)':' · ⚠️ 暂无可采纳方案（部分选手未完成执行，裁判未给出推荐）';
+    }else if(execDone.length>0){
+      subTxt+=en?' · ⚠️ No adoptable solution (contenders finished; Judge recommended none — inspect manually)':' · ⚠️ 暂无可采纳方案（选手已完成执行，裁判未给出推荐，请人工检查）';
+    }else if(contenders.length>0&&knownUnfinished.length===contenders.length){
+      subTxt+=en?' · ⚠️ No adoptable solution (no contender completed execution; re-run or inspect errors)':' · ⚠️ 暂无可采纳方案（参赛选手均未完成执行，请重新执行或检查报错）';
+    }else{
+      subTxt+=en?' · ⚠️ No adoptable solution (no auto-check configured; inspect contender status/output manually)':' · ⚠️ 暂无可采纳方案（未配置自动验收，请人工检查选手状态与产出）';
+    }
   }else if(meta.recommended){
-    subTxt+=' · ⭐ 裁判推荐：'+dn(meta.recommended);
+    subTxt+=(en?' · ⭐ Judge Pick: ':' · ⭐ 裁判推荐：')+dn(meta.recommended);
   }else if(meta.judge_parse_error){
-    subTxt+=' · ℹ️ 裁判未按标准格式给出推荐，请审阅下方 Diff 与门禁结果人工拍板';
+    subTxt+=hasGate
+      ?(en?' · ℹ️ Judge format unrecognized — review Diff & gate results manually':' · ℹ️ 裁判未按标准格式给出推荐，请审阅下方 Diff 与门禁结果人工拍板')
+      :(en?' · ℹ️ Judge format unrecognized — review Diff & output manually':' · ℹ️ 裁判未按标准格式给出推荐，请审阅下方 Diff 与产出人工拍板');
   }
-  head.append(node('strong','⚔️ 同题竞技场 · '+contenders.length+' 位 AI 独立并行比稿'),node('span',subTxt,'step-sub'));
+  head.append(node('strong',en?('⚔️ Parallel Arena · '+contenders.length+' Contenders'):('⚔️ 同题竞技场 · '+contenders.length+' 位 AI 独立并行比稿')),node('span',subTxt,'step-sub'));
   const grid=node('div','','arena-grid');
   for(const c of contenders){
     const s=slots[c]||{},isWin=meta.winner===c,isRec=!meta.winner&&!meta.no_qualified&&meta.recommended===c,card=node('div','','arena-card'+(isWin?' winner':isRec?' recommended':'')),top=node('div','','arena-top');
@@ -593,65 +627,94 @@ function arenaPanel(t){
   box.append(head,grid);return box;
 }
 function arenaDecisionPanel(t,data){
-  const meta=arenaOf(t),ags=t.arena_gates||{},execMap=t.arena_exec_ok||{};
+  const {meta,contenders,slots,ags,hasGate,isExecOk,execDone,knownUnfinished,execFailed,qualified,gateBlockedDone,anyStale}=arenaStateSummary(t),en=curLang==='en';
   const staleSig=Object.entries(ags).map(([k,v])=>k+':'+(v&&v.stale?'S':(v&&v.passed?'P':'F'))).join(',');
-  const key=t.id+':'+t.pending_mid+':arena:'+(meta.recommended||'')+':'+(meta.no_qualified?'nq':'ok')+':'+staleSig;
+  const slotSig=contenders.map(c=>c+':'+((slots[c]||{}).status||'')+':'+(isExecOk(c)?'1':'0')).join(',');
+  const key=curLang+':'+t.id+':'+t.pending_mid+':arena:'+(hasGate?'g':'ng')+':'+(meta.recommended||'')+':'+(meta.no_qualified?'nq':'ok')+':'+staleSig+':'+slotSig;
   if(stepPanelEl&&stepPanelEl.dataset.key===key)return stepPanelEl;
-  const contenders=meta.contenders||[],slots=meta.slots||{},hasGate=!!(t.verify_cmd||'').trim(),rec=meta.no_qualified?'':(meta.recommended||'');
-  const isExecOk=c=>{const s=slots[c]||{};if(c in execMap)return !!execMap[c];return ['done','verify_failed','verify_stale'].includes(s.status)};
-  const qualified=contenders.filter(c=>{
-    const s=slots[c]||{},g=ags[c];
-    if(!isExecOk(c)||s.status!=='done')return false;
-    if(!hasGate)return true;
-    if(g&&g.configured)return !!g.passed&&!g.stale;
-    return !!(s.verify&&s.verify.passed);
-  });
-  const gateBlockedDone=contenders.filter(c=>!qualified.includes(c)&&isExecOk(c));
-  const execFailed=contenders.filter(c=>!isExecOk(c));
-  const anyStale=gateBlockedDone.some(c=>ags[c]&&ags[c].stale);
-  const box=node('section','','step-panel '+((meta.no_qualified||!qualified.length)?'gate-fail':'question'));box.dataset.key=key;
+  const rec=meta.no_qualified?'':(meta.recommended||'');
+  const noPick=!!(meta.no_qualified||!qualified.length);
+  const box=node('section','','step-panel '+(noPick?'gate-fail':'question'));box.dataset.key=key;
   const head=node('div','','step-head');
-  if(!qualified.length){
-    head.append(
-      node('strong',anyStale?'⚠️ 验收结果已过期 · 工作区代码已变更，需要重新验收':'⚠️ 暂无合格方案 · 所有参赛 AI 均未通过自动验收门禁（或未完成执行）'),
-      node('span',anyStale?'检测到工作区文件在上次验收通过后被修改，旧的通过记录不能作为合并依据。请点下方「重新运行验收门禁」验证最新代码，或填写原因人工放行。':'平台不会将未过门禁或执行失败的方案伪装成合格交付。你可以点「重试验收」、指定选手「继续修复」，或对已完成交付但门禁未过的方案执行「人工放行采纳」。','step-sub')
-    );
+  if(hasGate){
+    if(!qualified.length){
+      head.append(
+        node('strong',anyStale?(en?'⚠️ Verification Stale · Workspace Changed After Check':'⚠️ 验收结果已过期 · 工作区代码已变更，需要重新验收'):(en?'⚠️ No Qualified Solution · Contenders Failed Verification Gate (or Execution)':'⚠️ 暂无合格方案 · 所有参赛 AI 均未通过自动验收门禁（或未完成执行）')),
+        node('span',anyStale?(en?'Workspace files changed after the last check passed; stale results cannot merge cleanly. Click "Re-run Verification Gate" below or override with reason.':'检测到工作区文件在上次验收后被修改，旧的通过记录不能作为合并依据。请点下方「重新运行验收门禁」验证最新代码，或填写原因人工放行。'):(en?'Unverified or failed contenders cannot merge as verified deliverables. Re-run verification, ask a contender to continue fixing, or manually override with reason.':'平台不会将未过门禁或执行失败的方案伪装成合格交付。你可以点「重试验收」、指定选手「继续修复」，或对已完成交付但门禁未过的方案执行「人工放行采纳」。'),'step-sub')
+      );
+    }else if(meta.no_qualified){
+      head.append(
+        node('strong',en?'⚠️ No Qualified Solution Recommended by Judge':'⚠️ 暂无合格方案 · 裁判未推荐任何参赛方案'),
+        node('span',en?'Although auto-verification passed for some contenders, the Judge recommended none. Review Diff/evidence carefully, request fixes, or pick manually.':'虽有选手通过自动验收门禁，但裁判评审认为暂不满足需求。请结合下方 Diff 与评审表继续修复、重新运行验收，或由人工审慎拍板。','step-sub')
+      );
+    }else{
+      head.append(
+        node('strong',(rec&&qualified.includes(rec))?(en?('🏆 Judge Recommended: '+dn(rec)+' — Confirm Final Pick'):('🏆 裁判评审完毕（推荐：'+dn(rec)+'），请拍板最终采纳方案')):(en?'⚖️ Judge Finished — Pick from Verified Contenders':'⚖️ 裁判评审完毕，请从下方合格方案中拍板采纳')),
+        node('span',(t.project_dir?(en?'Adopting a verified contender squash-merges its Worktree into your main project; ':'采纳合格方案后自动将其 Worktree 代码 Squash 合并回主项目目录；'):(en?'Click to adopt the final solution; ':'点击采纳选定最终方案；'))+(anyStale?(en?'(Note: some contenders have stale checks and require re-verification.)':'（注：部分选手代码已变更导致原验收过期，需重验后方可合格采纳）'):(en?'Any difference from AI recommendation is recorded automatically.':'若你选择的方案与 AI 推荐不同，系统会自动如实记录决策差异。')),'step-sub')
+      );
+    }
   }else{
-    const en=curLang==='en';
-    head.append(
-      node('strong',(rec&&qualified.includes(rec))?(en?('🏆 Judge Recommended: '+dn(rec)+' — Confirm Final Pick'):('🏆 裁判评审完毕（推荐：'+dn(rec)+'），请拍板最终采纳方案')):(hasGate?(en?'⚖️ Judge Finished — Pick from Verified Contenders':'⚖️ 裁判评审完毕，请从下方合格方案中拍板采纳'):(en?'⚖️ Judge Finished — Pick a Completed Solution (No Auto-Check)':'⚖️ 裁判评审完毕（未配置自动验收），请审阅 Diff 后拍板采纳'))),
-      node('span',(t.project_dir?(hasGate?(en?'Adopting a verified contender squash-merges its Worktree into your main project; ':'采纳合格方案后自动将其 Worktree 代码 Squash 合并回主项目目录；'):(en?'No verify_cmd configured — adopting squash-merges its Worktree into your main project; ':'本单未配置自动验收门禁，采纳后将其 Worktree 代码合并回主项目目录；')):(en?'Click to adopt the final solution; ':'点击采纳选定最终方案；'))+(anyStale?(en?'(Note: some contenders have stale checks and require re-verification.)':'（注：部分选手代码已变更导致原验收过期，需重验后方可合格采纳）'):(en?'Any difference from AI recommendation is recorded automatically.':'若你选择的方案与 AI 推荐不同，系统会自动如实记录决策差异。')),'step-sub')
-    );
+    if(noPick){
+      if(execDone.length>0&&knownUnfinished.length>0){
+        head.append(
+          node('strong',en?'⚠️ No Adoptable Solution · Judge Recommended None (Some Contenders Unfinished)':'⚠️ 暂无可采纳方案 · 裁判未给出推荐（部分选手未完成执行）'),
+          node('span',en?'No auto-verification is configured; some contenders did not finish execution and the Judge recommended none of the completed ones. Re-run unfinished contenders, or inspect completed Diff/output manually before deciding.':'本单未配置自动验收；部分选手未完成执行，且裁判未推荐已完成方案。请让未完成选手重新执行，或人工检查已完成方案的 Diff 与产出后决定。','step-sub')
+        );
+      }else if(execDone.length>0){
+        head.append(
+          node('strong',en?'⚠️ No Adoptable Solution · Judge Recommended None (Manual Inspection Needed)':'⚠️ 暂无可采纳方案 · 裁判未推荐任何方案（需人工检查）'),
+          node('span',en?'No auto-verification is configured; contenders finished execution, but the Judge recommended none. Inspect the output and Diff manually below before deciding whether to adopt.':'本单未配置自动验收；参赛选手已完成执行，但裁判评审未推荐可采纳方案。请先人工检查下方参赛产出与 Diff，确认可用后再手动采纳。','step-sub')
+        );
+      }else if(contenders.length>0&&knownUnfinished.length===contenders.length){
+        head.append(
+          node('strong',en?'⚠️ No Adoptable Solution · Contenders Did Not Complete Execution':'⚠️ 暂无可采纳方案 · 参赛选手未完成执行'),
+          node('span',en?'No auto-verification is configured and contenders did not finish execution; no adoptable solution is available. Inspect the error output below or re-run an unfinished contender.':'本单未配置自动验收；当前参赛选手未完成执行，暂无可采纳方案。请人工检查下方报错输出，或指定未完成选手重新执行。','step-sub')
+        );
+      }else{
+        head.append(
+          node('strong',en?'⚠️ No Adoptable Solution Available':'⚠️ 暂无可采纳方案'),
+          node('span',en?'No auto-verification is configured and no completed solution is ready to adopt. Inspect contender execution status and output manually below.':'本单未配置自动验收，当前暂无可采纳的已完成方案；请人工检查下方选手执行状态与产出记录。','step-sub')
+        );
+      }
+    }else{
+      head.append(
+        node('strong',(rec&&qualified.includes(rec))?(en?('🏆 Judge Recommended: '+dn(rec)+' — Confirm Final Pick'):('🏆 裁判评审完毕（推荐：'+dn(rec)+'），请拍板最终采纳方案')):(en?'⚖️ Judge Finished — Pick a Completed Solution (No Auto-Check)':'⚖️ 裁判评审完毕（未配置自动验收），请审阅 Diff 后拍板采纳')),
+        node('span',(t.project_dir?(en?'No verify_cmd configured — adopting squash-merges its Worktree into your main project; ':'本单未配置自动验收，采纳后将其 Worktree 代码合并回主项目目录；'):(en?'Click to adopt the final solution; ':'点击采纳选定最终方案；'))+(en?'Any difference from AI recommendation is recorded automatically.':'若你选择的方案与 AI 推荐不同，系统会自动如实记录决策差异。'),'step-sub')
+      );
+    }
   }
-  const needInput=gateBlockedDone.length>0||execFailed.length>0;
+  const needInput=(hasGate&&gateBlockedDone.length>0)||execFailed.length>0;
   const area=node('textarea','','step-input');area.rows=2;area.maxLength=5000;
-  area.placeholder=gateBlockedDone.length?'给选手继续修复的补充提示（可留空）；若要「人工放行采纳」已完成但未过门禁方案，必须在此填写放行原因与已知风险…':'可选：给未完成选手重新执行的补充提示…';
+  area.placeholder=(hasGate&&gateBlockedDone.length)?(en?'Optional fix hint for contenders; REQUIRED reason & known risks if using Manual Override…':'给选手继续修复的补充提示（可留空）；若要「人工放行采纳」已完成但未过门禁方案，必须在此填写放行原因与已知风险…'):(en?'Optional instructions for re-running an unfinished contender…':'可选：给未完成选手重新执行的补充提示…');
   const note=node('p','','step-note'),row=node('div','','step-actions');
   const act=async(action,agent='',needReason=false)=>{
     const txt=area.value.trim();
-    if(needReason&&!txt){note.textContent='⚠️ 人工放行未过门禁方案必须先在上方输入框填写放行原因';area.focus();return}
-    if(needReason&&!confirm('⚠️ 确认带风险人工放行并采纳 '+dn(agent)+' 的未过门禁方案？该操作将记录为「未验证人工放行合并」，不会显示为合格测试通过。'))return;
-    for(const b of row.querySelectorAll('button'))b.disabled=true;note.textContent='正在处理…';
+    if(needReason&&!txt){note.textContent=en?'⚠️ Please enter the manual override reason and risks above first':'⚠️ 人工放行未过门禁方案必须先在上方输入框填写放行原因';area.focus();return}
+    if(needReason&&!confirm(en?('⚠️ Confirm manual override to adopt unverified contender '+dn(agent)+'? It will be recorded as an unverified manual override merge.'):('⚠️ 确认带风险人工放行并采纳 '+dn(agent)+' 的未过门禁方案？该操作将记录为「未验证人工放行合并」，不会显示为合格测试通过。')))return;
+    for(const b of row.querySelectorAll('button'))b.disabled=true;note.textContent=en?'Processing…':'正在处理…';
     try{await api('/api/tasks/'+t.id+'/step',{action,content:action==='answer'?agent:txt,agent});stepPanelEl=null;detailVersion='';await refresh()}
     catch(e){note.textContent=e.message;for(const b of row.querySelectorAll('button'))b.disabled=false}
   };
   if(rec&&qualified.includes(rec)){
-    const mergeSuffix=t.project_dir?(hasGate?(curLang==='en'?' (Verified Merge)':'（合格合并）'):(curLang==='en'?' (Merge · No Auto-Check)':'（合并 · 未配置自动验收）')):'';
-    const b=node('button',(curLang==='en'?'⭐ Adopt Recommended ':'⭐ 按裁判推荐采纳 ')+dn(rec)+mergeSuffix,'primary');b.type='button';b.onclick=()=>act('recommend',rec);row.append(b);
+    const mergeSuffix=t.project_dir?(hasGate?(en?' (Verified Merge)':'（合格合并）'):(en?' (Merge · No Auto-Check)':'（合并 · 未配置自动验收）')):'';
+    const b=node('button',(en?'⭐ Adopt Recommended ':'⭐ 按裁判推荐采纳 ')+dn(rec)+mergeSuffix,'primary');b.type='button';b.onclick=()=>act('recommend',rec);row.append(b);
   }
   for(const c of qualified){
     if(c===rec)continue;
-    const b=node('button',(curLang==='en'?'Adopt ':'采纳 ')+dn(c)+(rec?(curLang==='en'?' (Override AI)':'（不同于推荐）'):'')+(t.project_dir?(curLang==='en'?' · Merge':' · 合并'):''),'secondary');b.type='button';b.onclick=()=>act('answer',c);row.append(b);
+    const lbl=(!hasGate&&meta.no_qualified)
+      ?(en?('Adopt '+dn(c)+' After Manual Check'+(t.project_dir?' · Merge':'')):('人工检查后采纳 '+dn(c)+(t.project_dir?' · 合并':'')))
+      :((en?'Adopt ':'采纳 ')+dn(c)+(rec?(en?' (Override AI)':'（不同于推荐）'):'')+(t.project_dir?(en?' · Merge':' · 合并'):''));
+    const b=node('button',lbl,'secondary');b.type='button';b.onclick=()=>act('answer',c);row.append(b);
   }
   if(hasGate&&gateBlockedDone.length){
-    const rvB=node('button','🔄 重新运行验收门禁','secondary');rvB.type='button';rvB.onclick=()=>act('reverify','');row.append(rvB);
+    const rvB=node('button',en?'🔄 Re-run Verification Gate':'🔄 重新运行验收门禁','secondary');rvB.type='button';rvB.onclick=()=>act('reverify','');row.append(rvB);
     for(const c of gateBlockedDone){
-      const fixB=node('button','🛠️ 让 '+dn(c)+' 继续修复','secondary');fixB.type='button';fixB.onclick=()=>act('redo',c);row.append(fixB);
-      const fpB=node('button','⚠️ 人工放行采纳 '+dn(c),'danger');fpB.type='button';fpB.onclick=()=>act('force_pass',c,true);row.append(fpB);
+      const fixB=node('button',en?('🛠️ Ask '+dn(c)+' to Continue Fixing'):('🛠️ 让 '+dn(c)+' 继续修复'),'secondary');fixB.type='button';fixB.onclick=()=>act('redo',c);row.append(fixB);
+      const fpB=node('button',en?('⚠️ Manual Override: Adopt '+dn(c)):('⚠️ 人工放行采纳 '+dn(c)),'danger');fpB.type='button';fpB.onclick=()=>act('force_pass',c,true);row.append(fpB);
     }
   }
   for(const c of execFailed){
-    const reB=node('button','🔁 让 '+dn(c)+' 重新执行（上次未完成）','secondary');reB.type='button';reB.onclick=()=>act('redo',c);row.append(reB);
+    const reB=node('button',en?('🔁 Re-run '+dn(c)+' (Unfinished)'):('🔁 让 '+dn(c)+' 重新执行（上次未完成）'),'secondary');reB.type='button';reB.onclick=()=>act('redo',c);row.append(reB);
   }
   box.append(head);if(needInput)box.append(area);box.append(row,note);stepPanelEl=box;return box;
 }
@@ -734,11 +797,35 @@ function renderTaskStatusBanner(t,data){
       sub=en?'Auto-fix attempts exhausted; cannot pass or merge cleanly. Re-run check, continue fixing, or override with reason below.':'自动修复已耗尽，任务已暂停（禁止伪装通过或一键合格合并）。请在下方门禁卡选择重新运行验收、继续修复或填写原因人工放行。';
       ctaLabel=en?'👇 Handle Gate Failure':'👇 定位门禁处理卡';ctaCls='danger';ctaFn=jumpPanel;
     }else if(t.pending_kind==='arena'){
-      const am=arenaOf(t),ags=t.arena_gates||{},anyStale=Object.values(ags).some(g=>g&&g.stale),hasGate=!!(t.verify_cmd||'').trim();
-      tone=(am.no_qualified||anyStale)?(anyStale?'tone-stale':'tone-fail'):'tone-wait';
-      tag=anyStale?(en?'⏳ Check Stale':'⏳ 竞技场 · 验收已过期'):(am.no_qualified?(en?'🛑 No Qualified':'🛑 竞技场 · 暂无合格方案'):(en?'⚖️ Arena Decision':'⚖️ 竞技场 · 待你拍板'));
-      who=en?'Next: Waiting for YOUR pick':'下一步：由你拍板选优';
-      sub=anyStale?(en?'Workspace files changed after check passed; re-run check before adopting.':'参赛工作区文件在验收后有新改动，需先点重新运行验收后再采纳。'):(am.no_qualified?(en?'All contenders failed the gate; re-run check, request fixes, or override with reason.':'全部参赛方案均未过门禁，请在下方选择继续修复、重新运行验收或带原因人工放行。'):(hasGate?(en?'Compare real Diff & 4-dimension Judge table below, then pick the winning solution.':'请结合下方参赛卡片 Diff 与裁判四维评审表，点击采纳最终方案。'):(en?'No auto-verification configured — review real Diff & Judge table below before adopting.':'本单未配置自动验收门禁，请人工审阅参赛 Diff 与裁判对比表后拍板采纳。')));
+      const {meta:am,contenders,hasGate,execDone,knownUnfinished,qualified,anyStale}=arenaStateSummary(t);
+      const noPick=!!(am.no_qualified||!qualified.length);
+      if(hasGate){
+        tone=(noPick||anyStale)?(anyStale?'tone-stale':'tone-fail'):'tone-wait';
+        tag=anyStale?(en?'⏳ Check Stale':'⏳ 竞技场 · 验收已过期'):(noPick?(en?'🛑 No Qualified':'🛑 竞技场 · 暂无合格方案'):(en?'⚖️ Arena Decision':'⚖️ 竞技场 · 待你拍板'));
+        who=en?'Next: Waiting for YOUR pick':'下一步：由你拍板选优';
+        sub=anyStale
+          ?(en?'Workspace files changed after check passed; re-run check before adopting.':'参赛工作区文件在验收后有新改动，需先点重新运行验收后再采纳。')
+          :(noPick
+            ?(en?'All contenders failed the gate; re-run check, request fixes, or override with reason.':'全部参赛方案均未过门禁，请在下方选择继续修复、重新运行验收或带原因人工放行。')
+            :(en?'Compare real Diff & 4-dimension Judge table below, then pick the winning solution.':'请结合下方参赛卡片 Diff 与裁判四维评审表，点击采纳最终方案。'));
+      }else{
+        tone=noPick?'tone-fail':'tone-wait';
+        tag=noPick?(en?'⚠️ No Adoptable Solution':'⚠️ 竞技场 · 暂无可采纳方案'):(en?'⚖️ Arena Decision':'⚖️ 竞技场 · 待你拍板');
+        who=noPick?(en?'Next: Re-run or Inspect Manually':'下一步：由你人工检查或重新执行'):(en?'Next: Waiting for YOUR pick':'下一步：由你拍板选优');
+        if(noPick){
+          if(execDone.length>0&&knownUnfinished.length>0){
+            sub=en?'No auto-check configured; some contenders did not finish and Judge recommended none. Re-run unfinished contenders or inspect completed output manually.':'本单未配置自动验收；部分选手未完成执行且裁判未给出推荐，请在下方让未完成选手重新执行，或人工检查已完成产出。';
+          }else if(execDone.length>0){
+            sub=en?'No auto-check configured; contenders finished execution, but Judge recommended none. Inspect Diff & output manually before deciding.':'本单未配置自动验收；参赛选手已完成执行但裁判未推荐可采纳方案，请人工检查下方 Diff 与产出后决定。';
+          }else if(contenders.length>0&&knownUnfinished.length===contenders.length){
+            sub=en?'No auto-check configured and contenders did not finish execution; re-run unfinished contenders or inspect error logs below.':'本单未配置自动验收，当前参赛选手均未完成执行；请在下方发起重新执行或人工检查报错日志。';
+          }else{
+            sub=en?'No auto-check configured and no adoptable solution available; inspect contender status and output manually below.':'本单未配置自动验收，当前暂无可采纳方案；请在下方人工检查选手执行状态与产出。';
+          }
+        }else{
+          sub=en?'No auto-verification configured — review real Diff & Judge table below before adopting.':'本单未配置自动验收，请人工审阅参赛 Diff 与裁判对比表后拍板采纳。';
+        }
+      }
       ctaLabel=en?'👇 Go to Decision':'👇 定位拍板面板';ctaCls='primary';ctaFn=jumpPanel;
     }else{
       tone='tone-wait';
@@ -1400,7 +1487,7 @@ const I18N={
   en:{tasksTabLabel:'Tasks',chatTabLabel:'Group Chat',settingsOpen:'⚙️ Settings',avatarOpen:'🎭 Avatars',toggleAgentsBtn:'🤖 Agents',sseLabel:'Live',queueLabel:'Queue',tasksHeading:'Tasks',openCreateLabel:'+ New Task',openChatCreateLabel:'+ New Chat',drawerTaskTitle:'New Task',drawerTaskSub:'Closing or switching tabs keeps your draft safe',closeCreateDrawer:'✕ Close',drawerChatTitle:'New Group Chat',drawerChatSub:'Closing or switching tabs keeps your draft safe',closeChatDrawer:'✕ Close',taskDraftTag:'Draft',chatDraftTag:'Draft',fPillAll:'All',fPillWait:'Awaiting',fPillRun:'Running',fPillDone:'Done',chatActivePill:'Active',createHeading:'New Task',createSubmitBtn:'Create Task',saveAsSchedBtn:'⏰ Schedule',chatCreateHeading:'New Group Chat',chatSubmitBtn:'Start Chat',chatListHeading:'Group Chats',cloneTaskBtn:'🔁 Clone Config',openFilesBtn:'📂 Deliverables',openMemBtn:'🧠 Project Memory',openGitBtn:'🔀 Diff & Merge',taskExportBtn:'📥 Export Report',chatExportBtn:'📥 Export Chat',chatBrief:'📋 To Task',chatContinue:'💬 Summarize & Continue',chatEnd:'⏹ End Chat',taskMoreSum:'⋯ More',chatMoreSum:'⋯ More',cancel:'⏹ Cancel Task',langBtn:'中文',ghImportBtn:'Import'},
   zh:{tasksTabLabel:'任务',chatTabLabel:'群聊',settingsOpen:'⚙️ 设置',avatarOpen:'🎭 头像设置',toggleAgentsBtn:'🤖 成员',sseLabel:'实时',queueLabel:'队列',tasksHeading:'任务',openCreateLabel:'+ 新建任务',openChatCreateLabel:'+ 发起群聊',drawerTaskTitle:'新建任务',drawerTaskSub:'随时收起或切换页面不会丢失已填草稿',closeCreateDrawer:'✕ 收起',drawerChatTitle:'发起群聊',drawerChatSub:'随时收起或切换页面不会丢失已写议题',closeChatDrawer:'✕ 收起',taskDraftTag:'草稿',chatDraftTag:'草稿',fPillAll:'全部',fPillWait:'待拍板',fPillRun:'进行中',fPillDone:'已完成',chatActivePill:'当前列表',createHeading:'新建任务',createSubmitBtn:'创建任务',saveAsSchedBtn:'⏰ 存为定时',chatCreateHeading:'发起群聊',chatSubmitBtn:'开始群聊',chatListHeading:'群聊',cloneTaskBtn:'🔁 复用配置新建',openFilesBtn:'📂 交付文件',openMemBtn:'🧠 项目记忆',openGitBtn:'🔀 审阅 Diff / 合并',taskExportBtn:'📥 导出报告',chatExportBtn:'📥 导出记录',chatBrief:'📋 转为任务',chatContinue:'💬 总结并续聊',chatEnd:'⏹ 结束讨论',taskMoreSum:'⋯ 更多',chatMoreSum:'⋯ 更多',cancel:'⏹ 取消任务',langBtn:'EN',ghImportBtn:'导入'}
 };
-function applyLang(){const d=I18N[curLang]||I18N.zh;for(const [k,v] of Object.entries(d)){if(k==='langBtn')$('langToggle').textContent=v;else if($(k))$(k).textContent=v}$('taskSearch').placeholder=curLang==='en'?'🔍 Search titles & history…':'🔍 搜标题或历史方案内容…';$('chatSearch').placeholder=curLang==='en'?'🔍 Search chats & messages…':'🔍 搜群聊标题或历史发言…';$('ghImportInput').placeholder=curLang==='en'?'🔗 Paste GitHub Issue/PR URL or owner/repo#12':'🔗 粘贴 GitHub Issue / PR 链接或 owner/repo#12 一键导入';document.documentElement.lang=curLang==='en'?'en':'zh-CN';launchpadEl=null;stepPanelEl=null;syncNotifyBtn();syncWideMode();updateTabAlerts();if(state)setHealth(true);if(latestDetailData&&latestDetailTask)renderDetail(latestDetailData,latestDetailTask);if($('gitDialog').open&&gitTaskId)loadGitReview();movePill(false)}
+function applyLang(){const d=I18N[curLang]||I18N.zh;for(const [k,v] of Object.entries(d)){if(k==='langBtn')$('langToggle').textContent=v;else if($(k))$(k).textContent=v}$('taskSearch').placeholder=curLang==='en'?'🔍 Search titles & history…':'🔍 搜标题或历史方案内容…';$('chatSearch').placeholder=curLang==='en'?'🔍 Search chats & messages…':'🔍 搜群聊标题或历史发言…';$('ghImportInput').placeholder=curLang==='en'?'🔗 Paste GitHub Issue/PR URL or owner/repo#12':'🔗 粘贴 GitHub Issue / PR 链接或 owner/repo#12 一键导入';document.documentElement.lang=curLang==='en'?'en':'zh-CN';launchpadEl=null;stepPanelEl=null;syncNotifyBtn();syncWideMode();updateTabAlerts();if(state){setHealth(true);renderTasks();renderChatTasks()}if(latestDetailData&&latestDetailTask)renderDetail(latestDetailData,latestDetailTask);if($('gitDialog').open&&gitTaskId)loadGitReview();movePill(false)}
 $('langToggle').onclick=()=>{curLang=curLang==='zh'?'en':'zh';localStorage.setItem('hub.lang',curLang);applyLang()};
 applyLang();
 

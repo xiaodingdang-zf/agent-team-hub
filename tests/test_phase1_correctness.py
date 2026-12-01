@@ -960,6 +960,284 @@ function detailMergePillText(t) {
         finally:
             hub.close()
 
+    def test_12_arena_no_qualified_without_verify_cmd_bilingual_rendering(self):
+        """Regression: Arena with verify_cmd='' and arena_meta.no_qualified=true must NEVER claim
+        gate failure, unavailable reverify, or manual override, and arenaPanel must NOT assert
+        'all AI failed execution' solely from no_qualified (zh & en)."""
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+
+        hub = self._make_hub("h12", ("claude", "codex", "gemini"))
+        try:
+            def mk_proj(name: str) -> Path:
+                p = self.dev_root / name
+                p.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=p, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=p, check=True)
+                subprocess.run(["git", "config", "user.name", "Tester"], cwd=p, check=True)
+                (p / "mod.py").write_text("VAL = 0\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=p, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=p, check=True)
+                return p
+
+            def writer_ok(tag: str, fname: str = "sol.py"):
+                def fn(prompt, workdir, **kwargs):
+                    if "裁判" in prompt:
+                        return Result(
+                            "done",
+                            "推荐方案：暂无合格方案\n"
+                            "| 参赛者 | 正确性 | 需求覆盖 | 测试结果 | 回归风险 |\n"
+                            "|---|---|---|---|---|\n"
+                            "| claude | 偏离需求 | 不完整 | 未配置 | 中 |\n"
+                            "| codex | 偏离需求 | 不完整 | 未配置 | 中 |\n",
+                            "",
+                            0.02,
+                        )
+                    target_dir = kwargs.get("project_dir") or workdir
+                    Path(target_dir, fname).write_text(f"# {tag}\n", encoding="utf-8")
+                    return Result("done", f"{tag} completed", "", 0.02)
+                return fn
+
+            # 1) Real Hub end-to-end: verify_cmd='' + both contenders done + Judge says 暂无合格方案
+            hub.adapters["claude"].run = writer_ok("A")
+            hub.adapters["codex"].run = writer_ok("B")
+            hub.adapters["gemini"].run = writer_ok("J")
+            t_done_nq = hub.create_task(
+                "Ungated Arena Judge NQ",
+                "Solve problem",
+                ["claude", "codex"],
+                "arena",
+                leader="gemini",
+                project_dir=str(mk_proj("p_arena_done_nq")),
+                verify_cmd="",
+            )
+            self._drain(hub, t_done_nq, max_steps=20)
+            s1 = hub.snapshot(t_done_nq)
+            t1 = next(x for x in s1["tasks"] if x["id"] == t_done_nq)
+            self.assertEqual(t1["status"], "waiting_user")
+            self.assertEqual(t1["pending_kind"], "arena")
+            self.assertTrue(json.loads(t1["arena_meta"])["no_qualified"])
+
+            # 2) Real Hub end-to-end: verify_cmd='' + 1 contender done, 1 contender failed + Judge says 暂无合格方案
+            hub.adapters["claude"].run = writer_ok("A")
+            hub.adapters["codex"].run = lambda prompt, workdir, **kw: Result("failed", "", "cli crash", 0.02)
+            t_partial_id = hub.create_task(
+                "Ungated Arena Partial NQ",
+                "Solve problem",
+                ["claude", "codex"],
+                "arena",
+                leader="gemini",
+                project_dir=str(mk_proj("p_arena_partial_nq")),
+                verify_cmd="",
+            )
+            self._drain(hub, t_partial_id, max_steps=20)
+            s2 = hub.snapshot(t_partial_id)
+            t2 = next(x for x in s2["tasks"] if x["id"] == t_partial_id)
+            self.assertEqual(t2["pending_kind"], "arena")
+            self.assertTrue(json.loads(t2["arena_meta"])["no_qualified"])
+
+            # 3) Ungated Arena where all contenders have unfinished/failed execution state
+            t3 = dict(t2)
+            t3["id"] = "ungated_all_failed"
+            m3 = json.loads(t3["arena_meta"])
+            for c in m3["contenders"]:
+                m3["slots"][c]["status"] = "failed"
+            t3["arena_meta"] = json.dumps(m3, ensure_ascii=False)
+            t3["arena_exec_ok"] = {"claude": False, "codex": False}
+
+            # 4) Minimal/bare arena_meta={contenders:[...], slots:{}, no_qualified:true} without slot status
+            t4 = dict(t1)
+            t4["id"] = "ungated_bare_nq"
+            t4["arena_meta"] = json.dumps({"contenders": ["claude", "codex"], "judge": "gemini", "slots": {}, "no_qualified": True})
+            t4.pop("arena_exec_ok", None)
+
+            # 5) Gated Arena control case: verify_cmd='false' -> all failed gate -> retains gate/reverify/override copy
+            hub.adapters["codex"].run = writer_ok("B")
+            t_gated_id = hub.create_task(
+                "Gated Arena Failed Gate",
+                "Solve problem",
+                ["claude", "codex"],
+                "arena",
+                leader="gemini",
+                project_dir=str(mk_proj("p_arena_gated_fail")),
+                verify_cmd=f"{sys.executable} -c 'import sys; sys.exit(2)'",
+            )
+            self._drain(hub, t_gated_id, max_steps=20)
+            s5 = hub.snapshot(t_gated_id)
+            t5 = next(x for x in s5["tasks"] if x["id"] == t_gated_id)
+            self.assertEqual(t5["pending_kind"], "arena")
+            self.assertTrue(json.loads(t5["arena_meta"])["no_qualified"])
+
+            cases = {
+                "ungated_done_nq": {"task": t1, "messages": s1["messages"]},
+                "ungated_partial_nq": {"task": t2, "messages": s2["messages"]},
+                "ungated_all_failed": {"task": t3, "messages": s2["messages"]},
+                "ungated_bare_nq": {"task": t4, "messages": s1["messages"]},
+                "gated_failed": {"task": t5, "messages": s5["messages"]},
+            }
+
+            html = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text("utf-8")
+            script_src = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)[0]
+
+            harness = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const src = fs.readFileSync(process.argv[3], 'utf8');
+
+function sliceFn(name) {
+  const idx = src.indexOf('function ' + name + '(');
+  if (idx < 0) throw new Error('Missing fn ' + name);
+  let depth = 0, started = false, i = idx;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '{') { depth++; started = true; }
+    else if (ch === '}') { depth--; if (started && depth === 0) return src.slice(idx, i + 1); }
+  }
+  throw new Error('Unclosed fn ' + name);
+}
+
+class FakeEl {
+  constructor(tag = 'div', text = '', cls = '') {
+    this.tag = tag;
+    this.textContent = text || '';
+    this.className = cls || '';
+    this.hidden = false;
+    this.disabled = false;
+    this.placeholder = '';
+    this.dataset = {};
+    this.style = {};
+    this.children = [];
+  }
+  append(...kids) {
+    for (const k of kids) {
+      if (k == null) continue;
+      this.children.push(typeof k === 'string' ? new FakeEl('#text', k) : k);
+    }
+  }
+  replaceChildren(...kids) { this.children = []; this.append(...kids); }
+  querySelectorAll(tag) {
+    const out = [];
+    const walk = el => {
+      for (const c of el.children || []) {
+        if (c.tag === tag) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  fullText() {
+    if (this.hidden) return '';
+    return [this.textContent, ...this.children.map(c => c.fullText())].filter(Boolean).join(' ');
+  }
+}
+
+const els = {};
+const $ = id => (els[id] || (els[id] = new FakeEl('div')));
+const node = (tag, text = '', cls = '') => new FakeEl(tag, text, cls);
+const dn = x => x || '';
+const avatarEl = (n, cls) => new FakeEl('span', '', cls);
+const badge = s => new FakeEl('span', s, 'badge');
+const arenaOf = t => { try { return JSON.parse(t.arena_meta || '{}') || {}; } catch (_) { return {}; } };
+const openGitReview = () => {};
+const openFilesDialog = () => {};
+const api = async () => ({});
+const refresh = async () => {};
+let curLang = 'zh', stepPanelEl = null, detailVersion = '';
+const ARENA_UNFINISHED_STATES = ['failed','cancelled','timeout','needs_login','running','queued'];
+
+eval([
+  sliceFn('isGitGateVerifiedPass'),
+  sliceFn('isTaskGateVerifiedPass'),
+  sliceFn('taskHasUnpassedGate'),
+  sliceFn('taskStateLabel'),
+  sliceFn('arenaStateSummary'),
+  sliceFn('arenaPanel'),
+  sliceFn('arenaDecisionPanel'),
+  sliceFn('renderTaskStatusBanner'),
+].join('\n'));
+
+const out = {};
+for (const [k, item] of Object.entries(payload)) {
+  out[k] = {};
+  for (const lang of ['zh', 'en']) {
+    curLang = lang;
+    stepPanelEl = null;
+    for (const key of Object.keys(els)) delete els[key];
+    renderTaskStatusBanner(item.task, { messages: item.messages });
+    const ap = arenaPanel(item.task);
+    const dp = arenaDecisionPanel(item.task, { messages: item.messages });
+    out[k][lang] = {
+      stateLabel: taskStateLabel(item.task),
+      bannerText: $('taskStatusBanner').fullText(),
+      arenaPanelText: ap.fullText(),
+      decisionText: dp.fullText(),
+      decisionButtons: dp.querySelectorAll('button').map(b => b.textContent),
+      placeholders: dp.querySelectorAll('textarea').map(a => a.placeholder),
+    };
+  }
+}
+console.log(JSON.stringify(out));
+"""
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                data_f, src_f, run_f = td_p / "cases.json", td_p / "script.js", td_p / "harness.js"
+                data_f.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+                src_f.write_text(script_src, encoding="utf-8")
+                run_f.write_text(harness, encoding="utf-8")
+                proc = subprocess.run([node_bin, str(run_f), str(data_f), str(src_f)], capture_output=True, text=True, check=True, timeout=20)
+                rendered = json.loads(proc.stdout)
+
+            bad_gate_zh = ("未过门禁", "未通过自动验收", "未通过验收门禁", "重新运行验收", "重试验收", "人工放行", "合格方案")
+            bad_gate_en = ("failed the gate", "failed auto-verification", "Failed Verification Gate", "Re-run check", "re-run check", "Re-run Verification", "override with reason", "Manual Override", "No Qualified")
+
+            for key in ("ungated_done_nq", "ungated_partial_nq", "ungated_all_failed", "ungated_bare_nq"):
+                r_zh = rendered[key]["zh"]
+                r_en = rendered[key]["en"]
+                zh_blob = " | ".join([r_zh["stateLabel"], r_zh["bannerText"], r_zh["arenaPanelText"], r_zh["decisionText"], *r_zh["decisionButtons"], *r_zh["placeholders"]])
+                en_blob = " | ".join([r_en["stateLabel"], r_en["bannerText"], r_en["arenaPanelText"], r_en["decisionText"], *r_en["decisionButtons"], *r_en["placeholders"]])
+                for bad in bad_gate_zh:
+                    self.assertNotIn(bad, zh_blob, f"{key} zh falsely rendered gate/reverify/override copy '{bad}': {zh_blob}")
+                for bad in bad_gate_en:
+                    self.assertNotIn(bad, en_blob, f"{key} en falsely rendered gate/reverify/override copy '{bad}': {en_blob}")
+                # Must state 暂无可采纳方案 / No Adoptable Solution in banner, arenaPanel, and decisionPanel
+                self.assertIn("暂无可采纳方案", r_zh["bannerText"])
+                self.assertIn("暂无可采纳方案", r_zh["arenaPanelText"])
+                self.assertIn("暂无可采纳方案", r_zh["decisionText"])
+                self.assertIn("No Adoptable Solution", r_en["bannerText"])
+                self.assertIn("No adoptable solution", r_en["arenaPanelText"])
+                self.assertIn("No Adoptable Solution", r_en["decisionText"])
+
+            # arenaPanel must NEVER claim "all AI failed execution" when contenders finished or status is unknown
+            for key in ("ungated_done_nq", "ungated_partial_nq", "ungated_bare_nq"):
+                self.assertNotIn("均未完成执行", rendered[key]["zh"]["arenaPanelText"])
+                self.assertNotIn("no contender completed execution", rendered[key]["en"]["arenaPanelText"])
+
+            # Action guidance & buttons match actual contender states
+            self.assertIn("人工检查", rendered["ungated_done_nq"]["zh"]["decisionText"])
+            self.assertIn("manually", rendered["ungated_done_nq"]["en"]["decisionText"])
+            self.assertTrue(any("人工检查后采纳 claude" in b for b in rendered["ungated_done_nq"]["zh"]["decisionButtons"]))
+            self.assertTrue(any("Adopt claude After Manual Check" in b for b in rendered["ungated_done_nq"]["en"]["decisionButtons"]))
+
+            self.assertTrue(any("重新执行" in b and "codex" in b for b in rendered["ungated_partial_nq"]["zh"]["decisionButtons"]))
+            self.assertTrue(any("Re-run codex" in b for b in rendered["ungated_partial_nq"]["en"]["decisionButtons"]))
+            self.assertTrue(any("人工检查后采纳 claude" in b for b in rendered["ungated_partial_nq"]["zh"]["decisionButtons"]))
+
+            self.assertIn("均未完成执行", rendered["ungated_all_failed"]["zh"]["arenaPanelText"])
+            self.assertTrue(all("采纳" not in b for b in rendered["ungated_all_failed"]["zh"]["decisionButtons"]))
+            self.assertEqual(len(rendered["ungated_all_failed"]["zh"]["decisionButtons"]), 2)
+
+            # Gated control case retains gate failure + reverify + manual override
+            self.assertIn("暂无合格方案", rendered["gated_failed"]["zh"]["bannerText"])
+            self.assertIn("No Qualified", rendered["gated_failed"]["en"]["bannerText"])
+            self.assertTrue(any("重新运行验收门禁" in b for b in rendered["gated_failed"]["zh"]["decisionButtons"]))
+            self.assertTrue(any("人工放行采纳" in b for b in rendered["gated_failed"]["zh"]["decisionButtons"]))
+            self.assertTrue(any("Re-run Verification Gate" in b for b in rendered["gated_failed"]["en"]["decisionButtons"]))
+            self.assertTrue(any("Manual Override" in b for b in rendered["gated_failed"]["en"]["decisionButtons"]))
+        finally:
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()
