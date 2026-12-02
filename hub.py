@@ -348,15 +348,18 @@ class Hub:
         self._live: dict[str, dict] = {}
         self._event_cond = threading.Condition()
         self._event_seq = 0
+        self._sse_wake_gen = 0
         self._event_buf: collections.deque[tuple[int, str, dict]] = collections.deque(maxlen=256)
         self._notified_states: dict[str, str] = {}
         self._remote_server: ThreadingHTTPServer | None = None
         self._remote_port_bound: int = 0
         self._remote_host_bound: str = ""
         self._remote_mode_bound: str = ""
+        self._remote_bearer_hash: str | None = None
         self._pair_state: dict | None = None
         self._pair_rate: dict[str, list[float]] = {}
         self._remote_sessions: dict[str, dict] = settings_mod.load_remote_sessions(self._sessions_dir())
+        self._revoked_bearer_hashes: list[str] = settings_mod.load_revoked_bearer_hashes(self._sessions_dir())
         self._sessions_dirty_at: float = 0.0
         self.db = sqlite3.connect(self.root / "hub.sqlite3", check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -4341,7 +4344,29 @@ class Hub:
         return f"{os_tag} · {br_tag}"[:60]
 
     def _persist_remote_sessions(self) -> None:
-        settings_mod.save_remote_sessions(self._remote_sessions, self._sessions_dir())
+        settings_mod.save_remote_sessions(
+            self._remote_sessions,
+            self._sessions_dir(),
+            revoked_bearer_hashes=self._revoked_bearer_hashes,
+        )
+
+    def _is_bearer_revoked(self, digest: str | None) -> bool:
+        d = str(digest or "").strip().lower()
+        if not d:
+            return False
+        with self.lock:
+            return any(hmac.compare_digest(d, r) for r in self._revoked_bearer_hashes)
+
+    def _current_remote_bearer_hash_locked(self) -> str | None:
+        bh = self._remote_bearer_hash
+        if not bh and self._remote_server is not None:
+            cls = self._remote_server.RequestHandlerClass
+            bh = getattr(cls, "remote_bearer_hash", None)
+            if not bh and getattr(cls, "remote_token", None):
+                bh = hashlib.sha256(str(cls.remote_token).encode("utf-8")).hexdigest()
+        if bh and any(hmac.compare_digest(bh, r) for r in self._revoked_bearer_hashes):
+            return None
+        return bh
         self._sessions_dirty_at = time.monotonic()
 
     def _prune_expired_sessions_locked(self, now_ts: float) -> bool:
@@ -4439,6 +4464,7 @@ class Hub:
 
     def _wake_sse_waiters(self) -> None:
         with self._event_cond:
+            self._sse_wake_gen += 1
             self._event_cond.notify_all()
 
     def logout_remote_session(self, raw_sess: str) -> bool:
@@ -4478,6 +4504,16 @@ class Hub:
             n = len(self._remote_sessions)
             self._remote_sessions.clear()
             self._pair_state = None
+            cur_bh = self._current_remote_bearer_hash_locked()
+            if cur_bh:
+                if not any(hmac.compare_digest(cur_bh, r) for r in self._revoked_bearer_hashes):
+                    self._revoked_bearer_hashes.append(cur_bh)
+                    self._revoked_bearer_hashes = self._revoked_bearer_hashes[-64:]
+                n += 1
+            self._remote_bearer_hash = None
+            if self._remote_server is not None:
+                self._remote_server.RequestHandlerClass.remote_bearer_hash = None
+                self._remote_server.RequestHandlerClass.remote_token = None
             self._persist_remote_sessions()
         self._wake_sse_waiters()
         return n
@@ -4594,6 +4630,9 @@ class Hub:
                 self._remote_port_bound = 0
                 self._remote_host_bound = ""
                 self._remote_mode_bound = ""
+                if old_to_stop is not None:
+                    old_to_stop.RequestHandlerClass.remote_bearer_hash = None
+                    old_to_stop.RequestHandlerClass.remote_token = None
         if not enabled:
             self._wake_sse_waiters()
             if old_to_stop is not None:
@@ -4606,7 +4645,19 @@ class Hub:
         )
         if rotate:
             self.revoke_all_remote_sessions()
+        reuse_port = 0
+        need_wake = False
         with self.lock:
+            if bearer_hash is not None:
+                if self._is_bearer_revoked(bearer_hash):
+                    logging.warning("Refusing to activate previously revoked CLI --remote-token; rotate token to re-enable Bearer auth.")
+                    eff_bearer_hash = None
+                    self._remote_bearer_hash = None
+                else:
+                    eff_bearer_hash = bearer_hash
+                    self._remote_bearer_hash = bearer_hash
+            else:
+                eff_bearer_hash = None if self._is_bearer_revoked(self._remote_bearer_hash) else self._remote_bearer_hash
             self._ensure_pairing_credential(refresh=rotate)
             if (
                 self._remote_server is not None
@@ -4614,15 +4665,25 @@ class Hub:
                 and self._remote_mode_bound == eff_mode
                 and (port == 0 or self._remote_port_bound == port)
             ):
-                if bearer_hash is not None:
-                    self._remote_server.RequestHandlerClass.remote_bearer_hash = bearer_hash
-                    self._wake_sse_waiters()
-                return self._remote_port_bound
-            old_to_stop = self._remote_server
-            self._remote_server = None
-            self._remote_port_bound = 0
-            self._remote_host_bound = ""
-            self._remote_mode_bound = ""
+                if bearer_hash is not None or rotate:
+                    self._remote_server.RequestHandlerClass.remote_bearer_hash = eff_bearer_hash
+                    if eff_bearer_hash is None:
+                        self._remote_server.RequestHandlerClass.remote_token = None
+                    need_wake = True
+                reuse_port = self._remote_port_bound
+            else:
+                old_to_stop = self._remote_server
+                self._remote_server = None
+                self._remote_port_bound = 0
+                self._remote_host_bound = ""
+                self._remote_mode_bound = ""
+                if old_to_stop is not None:
+                    old_to_stop.RequestHandlerClass.remote_bearer_hash = None
+                    old_to_stop.RequestHandlerClass.remote_token = None
+        if reuse_port:
+            if need_wake:
+                self._wake_sse_waiters()
+            return reuse_port
         if old_to_stop is not None:
             self._wake_sse_waiters()
             old_to_stop.shutdown()
@@ -4631,7 +4692,7 @@ class Hub:
             remote_cls = type(
                 "RemoteHandler",
                 (Handler,),
-                {"hub": self, "remote_token": None, "remote_bearer_hash": bearer_hash, "_remote_listener": True},
+                {"hub": self, "remote_token": None, "remote_bearer_hash": eff_bearer_hash, "_remote_listener": True},
             )
             try:
                 srv = ThreadingHTTPServer((eff_host, port), remote_cls)
@@ -4706,6 +4767,7 @@ class Hub:
             "qr_svg": qr_svg,
             "pair_code": pair_code,
             "pair_ttl": ttl_left,
+            "bearer_active": bool(enabled and self._current_remote_bearer_hash_locked()),
             "sessions": self.list_remote_sessions_public(),
         }
 
@@ -5043,6 +5105,9 @@ class Hub:
         self._remote_port_bound = 0
         self._remote_host_bound = ""
         self._remote_mode_bound = ""
+        if srv is not None:
+            srv.RequestHandlerClass.remote_bearer_hash = None
+            srv.RequestHandlerClass.remote_token = None
         self._wake_sse_waiters()
         if srv is not None:
             try:
@@ -5246,15 +5311,25 @@ class Handler(BaseHTTPRequestHandler):
         return self.client_address[0] in ("127.0.0.1", "::1") and host in (f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost")
 
     def _active_bearer_hash(self) -> str | None:
-        if self.remote_bearer_hash:
-            return self.remote_bearer_hash
-        if self.remote_token:
-            return hashlib.sha256(self.remote_token.encode("utf-8")).hexdigest()
-        return None
+        bh = None
+        if self._remote_listener:
+            if self.hub._remote_server is not self.server:
+                return None
+            bh = self.hub._remote_bearer_hash or self.remote_bearer_hash
+            if not bh and self.remote_token:
+                bh = hashlib.sha256(self.remote_token.encode("utf-8")).hexdigest()
+        else:
+            if self.remote_bearer_hash:
+                bh = self.remote_bearer_hash
+            elif self.remote_token:
+                bh = hashlib.sha256(self.remote_token.encode("utf-8")).hexdigest()
+        if bh and self.hub._is_bearer_revoked(bh):
+            return None
+        return bh
 
     def _remote_listener_active(self) -> bool:
         if self._remote_listener:
-            return self.hub._remote_server is self.server or bool(self._active_bearer_hash())
+            return self.hub._remote_server is self.server
         return bool(self._active_bearer_hash())
 
     @staticmethod
@@ -5405,12 +5480,16 @@ class Handler(BaseHTTPRequestHandler):
             while sse_still_valid():
                 batch = []
                 with self.hub._event_cond:
-                    if not sse_still_valid():
-                        break
+                    wake_gen = self.hub._sse_wake_gen
+                if not sse_still_valid():
+                    break
+                with self.hub._event_cond:
+                    if self.hub._sse_wake_gen != wake_gen:
+                        continue
                     if not self.hub._event_buf or self.hub._event_buf[-1][0] <= cursor:
                         self.hub._event_cond.wait(timeout=15.0)
-                    if not sse_still_valid():
-                        break
+                    if self.hub._sse_wake_gen != wake_gen:
+                        continue
                     batch = [(seq, kind, payload) for seq, kind, payload in self.hub._event_buf if seq > cursor]
                     if batch:
                         cursor = batch[-1][0]
@@ -5865,6 +5944,13 @@ def main():
         hub = Hub(args.root, adapters=adapters)
         Handler.hub = hub
         if args.remote:
+            if bearer_hash and hub._is_bearer_revoked(bearer_hash):
+                print(
+                    "[Agent Team Hub] Warning: --remote-token matches a previously revoked credential (revoke_all) "
+                    "and was NOT activated. Replace --remote-token with a new secret (>=16 chars) to re-enable CLI Bearer auth.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             try:
                 rport = hub._sync_remote_server(
                     True,

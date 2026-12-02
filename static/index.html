@@ -1746,7 +1746,7 @@ $('remoteApplyBtn').onclick=()=>applyRemoteConfig();
 $('remoteRefreshPairBtn').onclick=()=>applyRemoteConfig({enabled:true,refresh_pair:true});
 $('remoteCopyBtn').onclick=async()=>{try{await navigator.clipboard.writeText($('remoteUrlText').textContent||'');$('remoteCopyBtn').textContent=curLang==='en'?'✓ Copied':'✓ 已复制';setTimeout(()=>{$('remoteCopyBtn').textContent=curLang==='en'?'📋 Copy Pairing URL':'📋 复制一次性链接'},1200)}catch(_){}};
 $('remoteRotateBtn').onclick=async()=>{
-  if(!confirm(curLang==='en'?'Revoke ALL paired devices immediately and generate a new one-time code?':'确认立即踢出全部已配对设备并刷新配对码？所有远程连接（含实时流）将即刻断开。'))return;
+  if(!confirm(curLang==='en'?'Revoke ALL paired devices and any active CLI Bearer token immediately, and generate a new one-time code? All remote connections (including SSE streams) will disconnect immediately.':'确认立即踢出全部已配对设备与当前 CLI Bearer 令牌并刷新配对码？所有远程连接（含实时流）将即刻断开。'))return;
   await applyRemoteConfig({enabled:true,revoke_all:true});
 };
 $('remoteLogoutBtn').onclick=async()=>{

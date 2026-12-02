@@ -107,7 +107,34 @@ def load_remote_sessions(custom_dir: Path | None = None, now_ts: float | None = 
     return out
 
 
-def save_remote_sessions(sessions: dict[str, dict], custom_dir: Path | None = None) -> None:
+def load_revoked_bearer_hashes(custom_dir: Path | None = None) -> list[str]:
+    p = remote_sessions_file(custom_dir)
+    try:
+        st = p.stat()
+        if not p.is_file() or (st.st_mode & 0o777) != 0o600:
+            return []
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items = raw.get("revoked_bearer_hashes") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        d = str(it or "").strip().lower()
+        if len(d) != 64 or any(c not in "0123456789abcdef" for c in d) or d in seen:
+            continue
+        seen.add(d)
+        out.append(d)
+    return out[-64:]
+
+
+def save_remote_sessions(
+    sessions: dict[str, dict],
+    custom_dir: Path | None = None,
+    revoked_bearer_hashes: list[str] | None = None,
+) -> None:
     clean_list = []
     for digest, it in list(sessions.items())[:32]:
         if len(digest) != 64:
@@ -120,9 +147,21 @@ def save_remote_sessions(sessions: dict[str, dict], custom_dir: Path | None = No
             "last_seen_at": float(it["last_seen_at"]),
             "label": str(it.get("label") or "Remote Device")[:60],
         })
+    raw_revoked = load_revoked_bearer_hashes(custom_dir) if revoked_bearer_hashes is None else revoked_bearer_hashes
+    clean_revoked: list[str] = []
+    seen_rev: set[str] = set()
+    for d in raw_revoked:
+        ds = str(d or "").strip().lower()
+        if len(ds) != 64 or any(c not in "0123456789abcdef" for c in ds) or ds in seen_rev:
+            continue
+        seen_rev.add(ds)
+        clean_revoked.append(ds)
+    payload: dict = {"sessions": clean_list}
+    if clean_revoked:
+        payload["revoked_bearer_hashes"] = clean_revoked[-64:]
     _write_private(
         remote_sessions_file(custom_dir),
-        json.dumps({"sessions": clean_list}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
     )
 
 

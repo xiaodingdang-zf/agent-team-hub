@@ -1049,6 +1049,306 @@ console.log(JSON.stringify(report));
             self.assertIn(expected_ro, r["lpText"])
             self.assertIn("HTTP", r["lanBanner"])
 
+    def test_cli_bearer_vs_cookie_revocation_close_rebind_and_restart_matrix(self):
+        import hashlib
+        import socket
+        import subprocess
+
+        def free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        def pair_cookie(rport: int) -> tuple[str, str]:
+            p = self.hub._ensure_pairing_credential(refresh=True)
+            with self.hub.lock:
+                self.hub._pair_rate.clear()
+            sc, hdrs, _ = self._http(
+                rport,
+                "POST",
+                "/api/remote/pair",
+                headers={
+                    "Host": f"100.64.0.9:{rport}",
+                    "Origin": f"http://100.64.0.9:{rport}",
+                    "Content-Type": "application/json",
+                    "X-ATH-Requested-With": "web",
+                },
+                body=json.dumps({"code": p["code_display"]}),
+            )
+            self.assertEqual(sc, 200)
+            ck = hdrs["set-cookie"].split(";", 1)[0]
+            pub_id = json.loads(self._http(self.lport, "GET", "/api/remote")[2])["sessions"][0]["id"]
+            return ck, pub_id
+
+        def open_sse(rport: int, auth_headers: dict[str, str]):
+            conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=3)
+            hdrs = {"Host": f"100.64.0.9:{rport}"}
+            hdrs.update(auth_headers)
+            conn.request("GET", "/api/events", headers=hdrs)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            first = resp.fp.readline().decode("utf-8", errors="replace").strip()
+            self.assertEqual(first, ": connected")
+            return conn, resp
+
+        def read_one_sse_event(resp, needle: str):
+            buf = ""
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                line = resp.fp.readline().decode("utf-8", errors="replace")
+                if not line:
+                    break
+                buf += line
+                if needle in buf:
+                    return buf
+            return buf
+
+        # --- Scenario 1: Single-device revoke (Cookie A revoked; Cookie B & Bearer stay active) ---
+        b1 = "fake_cli_bearer_token_phase1_0001"
+        b1_hash = hashlib.sha256(b1.encode("utf-8")).hexdigest()
+        rport1 = self.hub._sync_remote_server(True, 0, bind_mode="loopback", bind_host="127.0.0.1", bearer_hash=b1_hash)
+        ck_a, pub_a = pair_cookie(rport1)
+        ck_b, _ = pair_cookie(rport1)
+
+        sse_a_conn, sse_a_resp = open_sse(rport1, {"Cookie": ck_a})
+        sse_b_conn, sse_b_resp = open_sse(rport1, {"Cookie": ck_b})
+        sse_b1_conn, sse_b1_resp = open_sse(rport1, {"Authorization": f"Bearer {b1}"})
+
+        t0 = time.monotonic()
+        sc_rv1, _, _ = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"revoke_session": pub_a}),
+        )
+        self.assertEqual(sc_rv1, 200)
+        self.hub._emit_event("stream", {"mid": "m_cmp_1", "text": "SINGLE_REVOKE_SECRET"})
+        rest_a = sse_a_resp.read().decode("utf-8", errors="replace")
+        dt_a = time.monotonic() - t0
+        sse_a_conn.close()
+        self.assertLess(dt_a, 1.0, f"Cookie A SSE took {dt_a:.3f}s to close")
+        self.assertNotIn("SINGLE_REVOKE_SECRET", rest_a)
+
+        # Cookie A returns 403; Cookie B & Bearer still receive event and return 200
+        self.assertEqual(self._http(rport1, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport1}", "Cookie": ck_a})[0], 403)
+        self.assertIn("SINGLE_REVOKE_SECRET", read_one_sse_event(sse_b_resp, "SINGLE_REVOKE_SECRET"))
+        self.assertIn("SINGLE_REVOKE_SECRET", read_one_sse_event(sse_b1_resp, "SINGLE_REVOKE_SECRET"))
+        self.assertEqual(self._http(rport1, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport1}", "Cookie": ck_b})[0], 200)
+        self.assertEqual(self._http(rport1, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport1}", "Authorization": f"Bearer {b1}"})[0], 200)
+
+        # --- Scenario 2: revoke_all revokes BOTH Cookie B AND CLI Bearer, closes both SSE <1s, 0 leak, 403 ---
+        t0 = time.monotonic()
+        sc_ra, _, raw_ra = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": rport1, "revoke_all": True}),
+        )
+        self.assertEqual(sc_ra, 200)
+        ra_status = json.loads(raw_ra)
+        self.assertFalse(ra_status["bearer_active"])
+        self.assertEqual(ra_status["sessions"], [])
+        self.hub._emit_event("stream", {"mid": "m_cmp_2", "text": "REVOKE_ALL_SECRET"})
+        rest_b = sse_b_resp.read().decode("utf-8", errors="replace")
+        rest_b1 = sse_b1_resp.read().decode("utf-8", errors="replace")
+        dt_ra = time.monotonic() - t0
+        sse_b_conn.close()
+        sse_b1_conn.close()
+        self.assertLess(dt_ra, 1.0, f"SSE took {dt_ra:.3f}s to close after revoke_all")
+        self.assertNotIn("REVOKE_ALL_SECRET", rest_b)
+        self.assertNotIn("REVOKE_ALL_SECRET", rest_b1)
+        self.assertEqual(self._http(rport1, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport1}", "Cookie": ck_b})[0], 403)
+        self.assertEqual(self._http(rport1, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport1}", "Authorization": f"Bearer {b1}"})[0], 403)
+
+        # Verify revoked bearer hash persisted in 0600 remote_sessions.json without raw secret
+        sess_f = self.cfg / "remote_sessions.json"
+        self.assertEqual(sess_f.stat().st_mode & 0o777, 0o600)
+        raw_sf = sess_f.read_text(encoding="utf-8")
+        self.assertNotIn(b1, raw_sf)
+        self.assertIn(b1_hash, json.loads(raw_sf).get("revoked_bearer_hashes", []))
+        # Local admin remains healthy
+        self.assertEqual(self._http(self.lport, "GET", "/api/state")[0], 200)
+
+        # --- Scenario 3: Closing remote listener disconnects BOTH Cookie and Bearer SSE <1s, 0 leak ---
+        b2 = "fake_cli_bearer_token_phase2_0002"
+        b2_hash = hashlib.sha256(b2.encode("utf-8")).hexdigest()
+        rport2 = self.hub._sync_remote_server(True, rport1, bind_mode="loopback", bind_host="127.0.0.1", bearer_hash=b2_hash)
+        ck_c, _ = pair_cookie(rport2)
+        old_srv_close = self.hub._remote_server
+        sse_c_conn, sse_c_resp = open_sse(rport2, {"Cookie": ck_c})
+        sse_b2_conn, sse_b2_resp = open_sse(rport2, {"Authorization": f"Bearer {b2}"})
+
+        t0 = time.monotonic()
+        sc_off, _, _ = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": False}),
+        )
+        self.assertEqual(sc_off, 200)
+        self.hub._emit_event("stream", {"mid": "m_cmp_3", "text": "CLOSE_LISTENER_SECRET"})
+        rest_c = sse_c_resp.read().decode("utf-8", errors="replace")
+        rest_b2 = sse_b2_resp.read().decode("utf-8", errors="replace")
+        dt_off = time.monotonic() - t0
+        sse_c_conn.close()
+        sse_b2_conn.close()
+        self.assertLess(dt_off, 1.0, f"Closing listener took {dt_off:.3f}s")
+        self.assertNotIn("CLOSE_LISTENER_SECRET", rest_c)
+        self.assertNotIn("CLOSE_LISTENER_SECRET", rest_b2)
+        self.assertIsNone(old_srv_close.RequestHandlerClass.remote_bearer_hash)
+        # Even if a residual bearer hash were manually attached to the closed handler class, it must NOT be active
+        old_srv_close.RequestHandlerClass.remote_bearer_hash = b2_hash
+        dummy_h = object.__new__(old_srv_close.RequestHandlerClass)
+        dummy_h.server = old_srv_close
+        self.assertFalse(dummy_h._remote_listener_active())
+        self.assertIsNone(dummy_h._active_bearer_hash())
+        self.assertEqual(self._http(self.lport, "GET", "/api/state")[0], 200)
+
+        # --- Scenario 4: Rebinding remote listener (port P1 -> P2) kills old Cookie & Bearer SSE <1s, 0 leak ---
+        b3 = "fake_cli_bearer_token_phase3_0003"
+        b3_hash = hashlib.sha256(b3.encode("utf-8")).hexdigest()
+        p_old = free_port()
+        p_new = free_port()
+        while p_new == p_old:
+            p_new = free_port()
+        self.hub._sync_remote_server(True, p_old, bind_mode="loopback", bind_host="127.0.0.1", bearer_hash=b3_hash)
+        ck_d, _ = pair_cookie(p_old)
+        old_srv_rebind = self.hub._remote_server
+        sse_d_conn, sse_d_resp = open_sse(p_old, {"Cookie": ck_d})
+        sse_b3_conn, sse_b3_resp = open_sse(p_old, {"Authorization": f"Bearer {b3}"})
+
+        t0 = time.monotonic()
+        sc_rb, _, _ = self._http(
+            self.lport,
+            "POST",
+            "/api/remote",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"enabled": True, "port": p_new, "bind_mode": "loopback", "bind_host": "127.0.0.1"}),
+        )
+        self.assertEqual(sc_rb, 200)
+        self.hub._emit_event("stream", {"mid": "m_cmp_4", "text": "REBIND_OLD_LISTENER_SECRET"})
+        rest_d = sse_d_resp.read().decode("utf-8", errors="replace")
+        rest_b3 = sse_b3_resp.read().decode("utf-8", errors="replace")
+        dt_rb = time.monotonic() - t0
+        sse_d_conn.close()
+        sse_b3_conn.close()
+        self.assertLess(dt_rb, 1.0, f"Rebind took {dt_rb:.3f}s to close old SSE")
+        self.assertNotIn("REBIND_OLD_LISTENER_SECRET", rest_d)
+        self.assertNotIn("REBIND_OLD_LISTENER_SECRET", rest_b3)
+        dummy_rb = object.__new__(old_srv_rebind.RequestHandlerClass)
+        dummy_rb.server = old_srv_rebind
+        old_srv_rebind.RequestHandlerClass.remote_bearer_hash = b3_hash
+        self.assertFalse(dummy_rb._remote_listener_active())
+        self.assertIsNone(dummy_rb._active_bearer_hash())
+        # Turn off remote before subprocess test
+        self.hub._sync_remote_server(False, 0)
+
+        # --- Scenario 5: CLI --remote-token subprocess revoke_all + restart with SAME token stays 403 ---
+        cli_cfg = self.base / "cli_restart_cfg"
+        cli_root = self.base / "cli_restart_root"
+        cli_cfg.mkdir(exist_ok=True)
+        cli_root.mkdir(exist_ok=True)
+        cli_tok_old = "cli_restart_revoked_token_999999"
+        cli_tok_new = "cli_restart_rotated_token_888888"
+
+        def start_cli(l_port: int, r_port: int, tok: str):
+            env = {
+                **os.environ,
+                "AGENT_HUB_CONFIG": str(cli_cfg),
+                "HUB_TEST_MODE": "1",
+                "HUB_REMOTE_LOOPBACK": "1",
+            }
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parents[1] / "hub.py"),
+                    "--port", str(l_port),
+                    "--root", str(cli_root),
+                    "--fake-agents",
+                    "--remote",
+                    "--remote-bind", "loopback",
+                    "--remote-host", "127.0.0.1",
+                    "--remote-port", str(r_port),
+                    "--remote-token", tok,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                try:
+                    sc_chk, _, _ = self._http(l_port, "GET", "/api/state")
+                    if sc_chk == 200:
+                        return proc
+                except OSError:
+                    time.sleep(0.1)
+            proc.terminate()
+            out, err = proc.communicate(timeout=5)
+            self.fail(f"CLI hub did not start: stdout={out}\nstderr={err}")
+
+        def stop_cli(proc):
+            proc.terminate()
+            try:
+                _, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _, err = proc.communicate(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            return err
+
+        lp1, rp1 = free_port(), free_port()
+        p1 = start_cli(lp1, rp1, cli_tok_old)
+        try:
+            # Initially Bearer works (200) and SSE connects
+            self.assertEqual(self._http(rp1, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rp1}", "Authorization": f"Bearer {cli_tok_old}"})[0], 200)
+            c_sse, r_sse = open_sse(rp1, {"Authorization": f"Bearer {cli_tok_old}"})
+            # Local admin executes revoke_all
+            t0 = time.monotonic()
+            sc_cli_ra, _, _ = self._http(
+                lp1,
+                "POST",
+                "/api/remote",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"enabled": True, "port": rp1, "bind_mode": "loopback", "bind_host": "127.0.0.1", "revoke_all": True}),
+            )
+            self.assertEqual(sc_cli_ra, 200)
+            r_sse.read()
+            dt_cli = time.monotonic() - t0
+            c_sse.close()
+            self.assertLess(dt_cli, 1.0, f"CLI Bearer SSE took {dt_cli:.3f}s to close after revoke_all")
+            self.assertEqual(self._http(rp1, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rp1}", "Authorization": f"Bearer {cli_tok_old}"})[0], 403)
+        finally:
+            stop_cli(p1)
+
+        # Restart with the EXACT SAME --remote-token still in argv -> MUST remain 403!
+        lp2, rp2 = free_port(), free_port()
+        p2 = start_cli(lp2, rp2, cli_tok_old)
+        try:
+            self.assertEqual(self._http(lp2, "GET", "/api/state")[0], 200)
+            self.assertEqual(self._http(rp2, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rp2}", "Authorization": f"Bearer {cli_tok_old}"})[0], 403)
+            rem_st2 = json.loads(self._http(lp2, "GET", "/api/remote")[2])
+            self.assertFalse(rem_st2["bearer_active"])
+        finally:
+            err2 = stop_cli(p2)
+        self.assertIn("previously revoked", err2)
+
+        # Restart with a NEW rotated --remote-token -> new token returns 200, old token still 403
+        lp3, rp3 = free_port(), free_port()
+        p3 = start_cli(lp3, rp3, cli_tok_new)
+        try:
+            self.assertEqual(self._http(rp3, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rp3}", "Authorization": f"Bearer {cli_tok_new}"})[0], 200)
+            self.assertEqual(self._http(rp3, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rp3}", "Authorization": f"Bearer {cli_tok_old}"})[0], 403)
+        finally:
+            stop_cli(p3)
+
 
 if __name__ == "__main__":
     unittest.main()
