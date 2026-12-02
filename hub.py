@@ -2287,7 +2287,7 @@ class Hub:
         name = str(data.get("name") or "").strip()
         source = "-"
         if not key and name in self.custom and settings_mod.key_file(name).is_file(): source = str(settings_mod.key_file(name))
-        worker = [sys.executable, str(Path(__file__).with_name("openai_worker.py")), "--list-models", "--protocol", protocol, "--auth", auth, source, url]
+        worker = settings_mod.worker_command("openai", "--list-models", "--protocol", protocol, "--auth", auth, source, url)
         env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_TOKEN"))}
         try:
             p = subprocess.run(worker, input=key + "\n", capture_output=True, text=True, timeout=40, env=env)
@@ -6135,8 +6135,8 @@ def main(argv: list[str] | None = None):
         os.chmod(log_file, 0o600)
     adapters = None
     if args.fake_agents:
-        fake = str(resource_root() / "tests" / "fake_agent.py")
-        adapters = {name: Adapter(name, [sys.executable, fake], timeout=3) for name in ("fake_a", "fake_b")}
+        fake_cmd = settings_mod.worker_command("fake-agent")
+        adapters = {name: Adapter(name, fake_cmd, timeout=3) for name in ("fake_a", "fake_b")}
     hub = None
     held_lock_fd: int | None = args.instance_lock_fd if args.instance_lock_fd >= 0 else None
     try:

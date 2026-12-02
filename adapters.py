@@ -15,6 +15,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+import settings as settings_mod
+
 MAX_CAPTURE = 4 * 1024 * 1024
 LOGIN_RE = re.compile(r"(?i)(please (log ?in|sign ?in|authenticate)|not logged in|login required|authentication required|请(先)?登录|需要登录|登录后|sign in to|unauthorized|invalid api key|workspace (is )?not trusted|untrusted workspace|trust (this|the) (folder|workspace|directory)|do you trust|需要信任|目录信任)")
 NETWORK_RE = re.compile(r"(?i)(connection (reset|refused|timed out)|network (error|unavailable)|econnreset|etimedout|temporarily unavailable|http (429|502|503|504)|status (429|502|503|504)|\beof\b|tls handshake|reconnecting\.\.\.|request timed out|stream disconnected|error sending request|failed to connect)")
@@ -241,7 +243,7 @@ class Adapter:
                     "--disable-slash-commands", "--output-format", "text", "--print-timeout", "540s"]
         if self.name == "claude":
             image_note = "\n仅可用 Read 读取本条消息列出的图片路径：\n" + "\n".join(map(str, images)) if images else ""
-            guard = shlex.join([sys.executable, str(Path(__file__).with_name("claude_read_guard.py")), str(images[0].parent)]) + " || exit 2" if images else ""
+            guard = shlex.join(settings_mod.worker_command("claude-read-guard", str(images[0].parent))) + " || exit 2" if images else ""
             settings = json.dumps({"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": guard}]}]}}) if images else ""
             # Prevent @file expansion, which occurs before PreToolUse hooks.
             return [*self.command, *m_long, "-p", prompt.replace("@", "＠") + image_note, "--append-system-prompt",
@@ -512,7 +514,7 @@ class Adapter:
 class MiniMaxAdapter(Adapter):
     def __init__(self, key_file: Path | None = None):
         self.key_file = key_file or Path.home() / ".config/agent-team-hub/minimax.env"
-        super().__init__("minimax", [sys.executable, str(Path(__file__).with_name("minimax_worker.py")), str(self.key_file)])
+        super().__init__("minimax", settings_mod.worker_command("minimax", str(self.key_file)))
 
     def check(self) -> tuple[str, str]:
         try:
@@ -534,7 +536,7 @@ class OpenAICompatAdapter(Adapter):
     def __init__(self, name: str, base_url: str, model: str, key_file: Path, protocol: str = "openai", auth: str = "bearer"):
         self.base_url, self.model, self.key_file = base_url, model, key_file
         options = ["--protocol", protocol, "--auth", auth] if (protocol, auth) != ("openai", "bearer") else []
-        super().__init__(name, [sys.executable, str(Path(__file__).with_name("openai_worker.py")), *options, str(key_file), base_url, model])
+        super().__init__(name, settings_mod.worker_command("openai", *options, str(key_file), base_url, model))
 
     def argv(self, prompt, workdir, images=None, project_dir=None, model: str = ""):
         prompt_path = workdir / f"{self.name}-prompt.txt"

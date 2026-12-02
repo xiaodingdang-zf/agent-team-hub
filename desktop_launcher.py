@@ -13,6 +13,7 @@ import atexit
 import hmac
 import json
 import os
+import runpy
 import secrets
 import signal
 import socket
@@ -28,6 +29,47 @@ from typing import Callable
 
 import hub as hub_mod
 import settings as settings_mod
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def dispatch_worker(kind: str, worker_args: list[str]) -> int:
+    """In-process dispatcher for frozen --run-worker <kind> invocations.
+    Preserves argv, stdin/stdout/stderr, exit codes, and secret-not-in-argv boundaries.
+    """
+    prev_argv = sys.argv
+    try:
+        if kind == "claude-read-guard":
+            import claude_read_guard
+            sys.argv = ["claude_read_guard.py", *worker_args]
+            return int(claude_read_guard.main())
+        if kind == "minimax":
+            import minimax_worker
+            sys.argv = ["minimax_worker.py", *worker_args]
+            return int(minimax_worker.main())
+        if kind == "openai":
+            import openai_worker
+            sys.argv = ["openai_worker.py", *worker_args]
+            return int(openai_worker.main())
+        if kind == "fake-agent":
+            fake_path = hub_mod.resource_root() / "tests" / "fake_agent.py"
+            sys.argv = [str(fake_path), *worker_args]
+            try:
+                runpy.run_path(str(fake_path), run_name="__main__")
+                return 0
+            except SystemExit as exc:
+                return int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        print(f"Unknown worker kind: {kind}", file=sys.stderr)
+        return 2
+    finally:
+        sys.argv = prev_argv
 
 
 class DesktopInstanceConflictError(RuntimeError):
@@ -142,8 +184,8 @@ def wait_for_ready_file(ready_file: Path, proc: subprocess.Popen, timeout: float
         if ready_file.is_file():
             try:
                 data = json.loads(ready_file.read_text(encoding="utf-8"))
-                port = int(data.get("port") or 0)
-                host = str(data.get("host") or "")
+                port = _safe_int(data.get("port"), 0) if isinstance(data, dict) else 0
+                host = str(data.get("host") or "") if isinstance(data, dict) else ""
                 if host == "127.0.0.1" and 1 <= port <= 65535:
                     return data
             except (OSError, ValueError, TypeError):
@@ -238,9 +280,9 @@ class DesktopLauncher:
     def _try_verify_existing(self, info: dict | None) -> bool:
         if not info:
             return False
-        s_pid = int(info.get("server_pid") or 0)
-        l_pid = int(info.get("launcher_pid") or 0)
-        port = int(info.get("port") or 0)
+        s_pid = _safe_int(info.get("server_pid"), 0)
+        l_pid = _safe_int(info.get("launcher_pid"), 0)
+        port = _safe_int(info.get("port"), 0)
         host = str(info.get("host") or "")
         inst_id = str(info.get("instance_id") or "")
         url = str(info.get("url") or (f"http://127.0.0.1:{port}/" if port else ""))
@@ -289,8 +331,8 @@ class DesktopLauncher:
                     except DesktopInstanceConflictError:
                         os.close(fd)
                         raise
-                    l_pid = int(info.get("launcher_pid") or 0)
-                    s_pid = int(info.get("server_pid") or 0)
+                    l_pid = _safe_int(info.get("launcher_pid"), 0)
+                    s_pid = _safe_int(info.get("server_pid"), 0)
                     if (l_pid and l_pid != os.getpid() and _pid_alive(l_pid)) or (s_pid and _pid_alive(s_pid)):
                         os.close(fd)
                         raise DesktopInstanceConflictError(
@@ -321,7 +363,7 @@ class DesktopLauncher:
             return
         if str(cur_info.get("lock_token") or "") != self._lock_token:
             return
-        if int(cur_info.get("launcher_pid") or 0) != os.getpid():
+        if _safe_int(cur_info.get("launcher_pid"), 0) != os.getpid():
             return
         try:
             self._lock_path.unlink()
@@ -490,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
     if raw and raw[0] == "--run-server":
         hub_mod.main(raw[1:])
         return 0
+    if len(raw) >= 2 and raw[0] == "--run-worker":
+        return dispatch_worker(raw[1], raw[2:])
     parser = argparse.ArgumentParser(description="Launch Agent Team Hub desktop session on 127.0.0.1")
     parser.add_argument("--port", type=int, default=8787, help="Preferred 127.0.0.1 port (auto-falls back if occupied)")
     parser.add_argument("--root", type=Path, default=None, help="Writable runtime data directory (defaults to OS user data dir)")

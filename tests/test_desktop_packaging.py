@@ -890,6 +890,142 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         finally:
             l4.stop()
 
+    def test_stage_2a_malformed_lock_types_and_all_five_worker_dispatches(self):
+        import subprocess as sp
+
+        launcher_py = str(Path(__file__).resolve().parents[1] / "desktop_launcher.py")
+
+        # --- 1. Valid JSON with wrong PID/port field types in .desktop-instance.lock must not crash ---
+        bad_type_dir = self.base / "bad_types_dir"
+        bad_type_cfg = self.base / "bad_types_cfg"
+        bad_type_dir.mkdir()
+        (bad_type_dir / desktop_launcher.DesktopLauncher.LOCK_FILENAME).write_text(
+            json.dumps({
+                "lock_token": 12345,
+                "launcher_pid": "not-a-pid",
+                "server_pid": [999],
+                "port": True,
+                "host": "127.0.0.1",
+            }),
+            encoding="utf-8",
+        )
+        dl_bt = desktop_launcher.DesktopLauncher(
+            preferred_port=0,
+            data_dir=bad_type_dir,
+            config_dir=bad_type_cfg,
+            open_browser=False,
+            fake_agents=True,
+            startup_timeout=12.0,
+        )
+        try:
+            u_bt = dl_bt.start()
+            self.assertTrue(u_bt.startswith("http://127.0.0.1:"))
+        finally:
+            dl_bt.stop()
+
+        # --- 2. worker_command() preserves source mode vs frozen --run-worker ---
+        self.assertTrue(settings_mod.worker_command("minimax", "k")[1].endswith("minimax_worker.py"))
+        with mock.patch.object(sys, "frozen", True, create=True):
+            self.assertEqual(settings_mod.worker_command("claude-read-guard", "/d"), [sys.executable, "--run-worker", "claude-read-guard", "/d"])
+            self.assertEqual(settings_mod.worker_command("minimax", "/k"), [sys.executable, "--run-worker", "minimax", "/k"])
+            self.assertEqual(settings_mod.worker_command("openai", "--list-models"), [sys.executable, "--run-worker", "openai", "--list-models"])
+            self.assertEqual(settings_mod.worker_command("fake-agent"), [sys.executable, "--run-worker", "fake-agent"])
+
+        # --- 3. Real subprocess execution of ALL 5 worker entries via desktop_launcher.py --run-worker ---
+        # 3a. claude-read-guard (allow valid image inside dir -> 0; reject outside file -> 2)
+        img_dir = self.base / "guard_imgs"
+        img_dir.mkdir()
+        good_img = img_dir / ("a" * 32 + ".png")
+        good_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        outside_f = self.base / "secret.txt"
+        outside_f.write_text("no", encoding="utf-8")
+
+        p_g_ok = sp.run(
+            [sys.executable, launcher_py, "--run-worker", "claude-read-guard", str(img_dir)],
+            input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(good_img)}}),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_g_ok.returncode, 0, p_g_ok.stderr)
+        p_g_deny = sp.run(
+            [sys.executable, launcher_py, "--run-worker", "claude-read-guard", str(img_dir)],
+            input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(outside_f)}}),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_g_deny.returncode, 2)
+        self.assertIn("limited", p_g_deny.stderr)
+
+        # 3b. minimax worker (preserves exit code 10 on missing/bad-perm key file; key never in argv)
+        prompt_f = self.base / "worker_prompt.txt"
+        prompt_f.write_text("hello", encoding="utf-8")
+        p_mm = sp.run(
+            [sys.executable, launcher_py, "--run-worker", "minimax", str(self.base / "missing_mm.env"), str(prompt_f)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_mm.returncode, 10)
+        self.assertIn("minimax.env", p_mm.stderr)
+
+        # 3c & 3d. openai worker (chat with 0600 key_file + --list-models with key over stdin, NEVER argv)
+        seen_auth: list[str] = []
+
+        class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_auth.append(self.headers.get("Authorization", ""))
+                body = json.dumps({"data": [{"id": "m-alpha"}, {"id": "m-beta"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                seen_auth.append(self.headers.get("Authorization", ""))
+                ln = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(ln)
+                body = json.dumps({"choices": [{"message": {"content": "hello-from-frozen-openai"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                return
+
+        oai_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        oai_url = f"http://127.0.0.1:{oai_srv.server_port}"
+        threading.Thread(target=oai_srv.serve_forever, daemon=True).start()
+        try:
+            key_f = self.base / "fake_oai.env"
+            key_f.write_text("API_KEY=fake_sk_file_123456\n", encoding="utf-8")
+            os.chmod(key_f, 0o600)
+            chat_argv = [sys.executable, launcher_py, "--run-worker", "openai", str(key_f), oai_url, "test-model", str(prompt_f)]
+            self.assertNotIn("fake_sk_file_123456", " ".join(chat_argv))
+            p_chat = sp.run(chat_argv, capture_output=True, text=True, timeout=10)
+            self.assertEqual(p_chat.returncode, 0, p_chat.stderr)
+            self.assertIn("hello-from-frozen-openai", p_chat.stdout)
+
+            list_argv = [
+                sys.executable, launcher_py, "--run-worker", "openai",
+                "--list-models", "--protocol", "openai", "--auth", "bearer", "-", oai_url,
+            ]
+            self.assertNotIn("stdin_secret_9876", " ".join(list_argv))
+            p_list = sp.run(list_argv, input="stdin_secret_9876\n", capture_output=True, text=True, timeout=10)
+            self.assertEqual(p_list.returncode, 0, p_list.stderr)
+            self.assertEqual(p_list.stdout.strip().splitlines(), ["m-alpha", "m-beta"])
+            self.assertIn("Bearer fake_sk_file_123456", seen_auth)
+            self.assertIn("Bearer stdin_secret_9876", seen_auth)
+        finally:
+            oai_srv.shutdown()
+            oai_srv.server_close()
+
+        # 3e. fake-agent worker (exit 0 + stdout OK; exit 1 + stderr crashed)
+        p_fa_ok = sp.run([sys.executable, launcher_py, "--run-worker", "fake-agent", "MODE=ok"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_fa_ok.returncode, 0, p_fa_ok.stderr)
+        self.assertEqual(p_fa_ok.stdout.strip(), "OK")
+        p_fa_err = sp.run([sys.executable, launcher_py, "--run-worker", "fake-agent", "MODE=crash"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_fa_err.returncode, 1)
+        self.assertIn("crashed", p_fa_err.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

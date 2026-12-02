@@ -81,6 +81,34 @@ def _has_private_file_mode(st_mode: int, os_name: str | None = None) -> bool:
     return (st_mode & 0o777) == 0o600
 
 
+def resource_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+_WORKER_SCRIPTS = {
+    "claude-read-guard": "claude_read_guard.py",
+    "minimax": "minimax_worker.py",
+    "openai": "openai_worker.py",
+    "fake-agent": str(Path("tests") / "fake_agent.py"),
+}
+
+
+def worker_command(kind: str, *args: str) -> list[str]:
+    """Build argv for internal Python workers.
+    Preserves [sys.executable, <script>.py, ...] in source mode; uses [sys.executable, '--run-worker', kind, ...] when frozen.
+    """
+    if kind not in _WORKER_SCRIPTS:
+        raise ValueError(f"Unknown worker kind: {kind}")
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--run-worker", kind, *args]
+    return [sys.executable, str(resource_dir() / _WORKER_SCRIPTS[kind]), *args]
+
+
 def config_dir() -> Path:
     return Path(os.environ.get("AGENT_HUB_CONFIG") or Path.home() / ".config" / "agent-team-hub")
 
