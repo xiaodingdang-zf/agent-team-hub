@@ -33,7 +33,72 @@ import git_ops
 import settings as settings_mod
 from adapters import Adapter, NETWORK_RE, custom_adapter, production_adapters
 
-ROOT = Path(__file__).resolve().parent
+def resource_root() -> Path:
+    """Return the read-only application resource directory (supports PyInstaller _MEIPASS and source checkout)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+ROOT = resource_root()
+
+
+def default_runtime_root(
+    frozen: bool | None = None,
+    platform_name: str | None = None,
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Return default writable runtime root: preserves source-tree ROOT unless frozen or AGENT_HUB_DATA_DIR is set."""
+    e = os.environ if env is None else env
+    override = str(e.get("AGENT_HUB_DATA_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if is_frozen:
+        return settings_mod.default_data_dir(platform_name=platform_name, env=e, home=home)
+    return ROOT
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _terminate_pid_tree(pid: int) -> None:
+    """Best-effort cross-platform termination of a managed subprocess tree without raising on missing POSIX APIs."""
+    if not pid or pid <= 0:
+        return
+    if _is_windows():
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        return
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, sigkill)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+    try:
+        os.kill(pid, sigkill)
+    except OSError:
+        pass
 BOUNDARY = ("You are part of a local agent team. Never log in, upload, publish, delete existing files, "
             "drive a GUI, or start an interactive terminal. All required information is in this prompt; "
             "do not read files or call tools except explicitly permitted image Read; answer directly in text. Unless the task asks otherwise, "
@@ -321,8 +386,11 @@ def now() -> str:
 
 
 class Hub:
-    def __init__(self, root: Path = ROOT, adapters: dict[str, Adapter] | None = None, start_scheduler: bool = True):
-        self.root = Path(root).resolve()
+    def __init__(self, root: Path | None = None, adapters: dict[str, Adapter] | None = None, start_scheduler: bool = True):
+        self.resource_root = resource_root()
+        self.root = Path(default_runtime_root() if root is None else root).resolve()
+        if getattr(sys, "frozen", False) and self.root == self.resource_root:
+            raise ValueError("Refusing to write runtime data into read-only packaged resource directory")
         self.root.mkdir(parents=True, exist_ok=True)
         for d in ("runs", "inbox", "inbox/processed", "inbox/rejected", "logs"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
@@ -412,6 +480,8 @@ class Hub:
         self._recover_running()
         self._check_agents()
         initial_path = self.root / "config" / "initial-agent-status.json"
+        if not initial_path.exists():
+            initial_path = self.resource_root / "config" / "initial-agent-status.json"
         if initial_path.exists():
             initial = json.loads(initial_path.read_text(encoding="utf-8"))
             for name in first_seen:
@@ -600,13 +670,13 @@ class Hub:
             for m in rows:
                 pid = m["pid"]
                 adapter = self.adapters.get(m["to_agent"])
-                if pid and adapter and adapter.command:
+                if pid and adapter and adapter.command and not _is_windows():
                     try:
                         cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], stdin=subprocess.DEVNULL,
                                              capture_output=True, text=True, timeout=3).stdout
                         marker = Path(adapter.command[0]).name
-                        if os.getpgid(pid) == pid and (marker in cmd or "fake_agent.py" in cmd):
-                            os.killpg(pid, signal.SIGKILL)
+                        if hasattr(os, "getpgid") and os.getpgid(pid) == pid and (marker in cmd or "fake_agent.py" in cmd):
+                            _terminate_pid_tree(pid)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
                 status = "queued" if m["attempts"] < MAX_ATTEMPTS else "failed"
@@ -3954,10 +4024,7 @@ class Hub:
             )
             self._live.pop(mid, None)
         if was_running and pid:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
+            _terminate_pid_tree(pid)
         if was_running:
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
@@ -5011,8 +5078,7 @@ class Hub:
             rows = self.db.execute("SELECT pid FROM messages WHERE task_id=? AND status='running'", (task_id,)).fetchall()
             for row in rows:
                 if row["pid"]:
-                    try: os.killpg(row["pid"], signal.SIGKILL)
-                    except ProcessLookupError: pass
+                    _terminate_pid_tree(row["pid"])
             self.db.execute("UPDATE messages SET status='cancelled',finished_at=? WHERE task_id=? AND status='queued'", (now(), task_id))
             self.db.execute("UPDATE tasks SET status='cancelled',finished_at=? WHERE id=?", (now(), task_id))
             self._export_thread(task_id)
@@ -5136,8 +5202,7 @@ class Hub:
         if self.thread: self.thread.join(timeout=3)
         with self.lock:
             for row in self.db.execute("SELECT pid FROM messages WHERE status='running' AND pid IS NOT NULL"):
-                try: os.killpg(row["pid"], signal.SIGKILL)
-                except ProcessLookupError: pass
+                _terminate_pid_tree(row["pid"])
         deadline = time.monotonic() + 15
         while self.active and time.monotonic() < deadline: time.sleep(.05)
         with self.lock: self.db.close()
@@ -5543,7 +5608,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._is_local() and not self._remote_route_allowed("GET", parsed.path):
             return self._send(403, {"error": REMOTE_DENY_MSG})
         if parsed.path == "/":
-            return self._send(200, (ROOT / "static" / "index.html").read_bytes(), "text/html")
+            return self._send(200, (self.hub.resource_root / "static" / "index.html").read_bytes(), "text/html")
         if parsed.path == "/api/events":
             return self._serve_sse()
         if parsed.path == "/api/state":
@@ -5925,7 +5990,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
-    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--root", type=Path, default=None)
+    parser.add_argument("--ready-file", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--remote", action="store_true", help="Enable isolated remote companion listener (Tailscale by default)")
     parser.add_argument("--remote-port", type=int, default=8788, help="Port for isolated remote companion listener (default: 8788)")
     parser.add_argument("--remote-bind", choices=("tailscale", "lan", "loopback"), default="tailscale", help="Interface mode for --remote (default: tailscale, fail-closed)")
@@ -5950,16 +6016,17 @@ def main():
     Handler.remote_token = None
     Handler.remote_bearer_hash = None
     if args.fake_agents and os.environ.get("HUB_TEST_MODE") != "1": parser.error("Fake agents require HUB_TEST_MODE=1")
-    log_dir = args.root / "logs"; log_dir.mkdir(parents=True, exist_ok=True)
+    runtime_root = (args.root or default_runtime_root()).resolve()
+    log_dir = runtime_root / "logs"; log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(log_dir / "hub.log", maxBytes=2_000_000, backupCount=3)],
                         format="%(asctime)s %(levelname)s %(message)s")
     adapters = None
     if args.fake_agents:
-        fake = str(ROOT / "tests" / "fake_agent.py")
+        fake = str(resource_root() / "tests" / "fake_agent.py")
         adapters = {name: Adapter(name, [sys.executable, fake], timeout=3) for name in ("fake_a", "fake_b")}
     hub = None
     try:
-        hub = Hub(args.root, adapters=adapters)
+        hub = Hub(runtime_root, adapters=adapters)
         Handler.hub = hub
         if args.remote:
             if bearer_hash and hub._is_bearer_revoked(bearer_hash):
@@ -6001,6 +6068,24 @@ def main():
                 flush=True,
             )
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        if args.ready_file is not None:
+            rf = Path(args.ready_file)
+            rf.parent.mkdir(parents=True, exist_ok=True)
+            tmp_rf = rf.with_suffix(rf.suffix + ".tmp")
+            tmp_rf.write_text(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "host": "127.0.0.1",
+                        "port": server.server_port,
+                        "url": f"http://127.0.0.1:{server.server_port}/",
+                        "root": str(runtime_root),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp_rf, rf)
     except SystemExit:
         raise
     except Exception:
@@ -6014,6 +6099,9 @@ def main():
         threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop_server)
     signal.signal(signal.SIGINT, stop_server)
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        signal.signal(sigbreak, stop_server)
     try: server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close(); hub.close()

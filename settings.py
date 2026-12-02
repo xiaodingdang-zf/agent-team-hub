@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shlex
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -47,6 +48,39 @@ def valid_model_id(val: str) -> bool:
     return bool(s) and not s.startswith("-") and bool(MODEL_RE.fullmatch(s))
 
 
+def default_data_dir(
+    platform_name: str | None = None,
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Return the platform-standard writable user data directory for packaged/desktop runs."""
+    e = os.environ if env is None else env
+    override = str(e.get("AGENT_HUB_DATA_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    plat = (platform_name or sys.platform).lower()
+    h = Path.home() if home is None else Path(home)
+    if plat == "darwin":
+        return h / "Library" / "Application Support" / "agent-team-hub"
+    if plat.startswith(("win", "cygwin")):
+        local_app = str(e.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_app) if local_app else (h / "AppData" / "Local")
+        return base / "agent-team-hub"
+    xdg = str(e.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else (h / ".local" / "share")
+    return base / "agent-team-hub"
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _has_private_file_mode(st_mode: int, os_name: str | None = None) -> bool:
+    if (os_name == "nt") if os_name is not None else _is_windows():
+        return True
+    return (st_mode & 0o777) == 0o600
+
+
 def config_dir() -> Path:
     return Path(os.environ.get("AGENT_HUB_CONFIG") or Path.home() / ".config" / "agent-team-hub")
 
@@ -72,7 +106,7 @@ def load_remote_sessions(custom_dir: Path | None = None, now_ts: float | None = 
     cur_ts = time.time() if now_ts is None else float(now_ts)
     try:
         st = p.stat()
-        if not p.is_file() or (st.st_mode & 0o777) != 0o600:
+        if not p.is_file() or not _has_private_file_mode(st.st_mode):
             return {}
         raw = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -125,7 +159,7 @@ def load_revoked_bearer_state(custom_dir: Path | None = None) -> tuple[list[str]
     if not p.is_file():
         return [], True, "remote_sessions.json is not a regular file; CLI Bearer auth fail-closed"
     mode = st.st_mode & 0o777
-    if mode != 0o600:
+    if not _has_private_file_mode(st.st_mode):
         return [], True, f"remote_sessions.json has insecure permissions {oct(mode)} (expected 0o600); CLI Bearer auth fail-closed"
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
@@ -273,12 +307,14 @@ def load() -> dict:
 
 def _write_private(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
+    if not _is_windows():
+        os.chmod(path.parent, 0o700)
     tmp = path.with_suffix(path.suffix + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(text)
     os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    if not _is_windows():
+        os.chmod(path, 0o600)
 
 
 def save(data: dict):

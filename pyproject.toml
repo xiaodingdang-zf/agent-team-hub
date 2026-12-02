@@ -14,9 +14,10 @@ keywords = ["ai-agents", "multi-agent", "orchestration", "claude-code", "codex",
 
 [project.scripts]
 agent-team-hub = "hub:main"
+agent-team-hub-desktop = "desktop_launcher:main"
 
 [tool.setuptools]
-py-modules = ["hub", "adapters", "providers", "settings", "git_ops", "extras", "openai_worker", "minimax_worker", "claude_read_guard"]
+py-modules = ["hub", "desktop_launcher", "adapters", "providers", "settings", "git_ops", "extras", "openai_worker", "minimax_worker", "claude_read_guard"]
 include-package-data = true
 
 [tool.setuptools.package-data]
