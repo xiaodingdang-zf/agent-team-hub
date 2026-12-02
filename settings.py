@@ -77,7 +77,7 @@ def _is_windows() -> bool:
 
 def _has_private_file_mode(st_mode: int, os_name: str | None = None) -> bool:
     if (os_name == "nt") if os_name is not None else _is_windows():
-        return True
+        return False
     return (st_mode & 0o777) == 0o600
 
 
@@ -148,7 +148,14 @@ def load_revoked_bearer_state(custom_dir: Path | None = None) -> tuple[list[str]
     """Return (revoked_hashes, fail_closed, reason).
     Distinguishes first-install missing file (fail_closed=False) from an existing file with
     wrong permissions, unreadable error, corrupt JSON, malformed entries, or overflow (fail_closed=True).
+    On Windows, remote credential persistence stays fail-closed until Windows ACL verification is implemented.
     """
+    if _is_windows():
+        return (
+            [],
+            True,
+            "Windows ACL verification for remote_sessions.json is not yet implemented; remote credential auth fail-closed",
+        )
     p = remote_sessions_file(custom_dir)
     try:
         st = p.lstat()

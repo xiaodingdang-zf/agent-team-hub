@@ -126,9 +126,15 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"AGENT_HUB_DATA_DIR": str(data_dir), "AGENT_HUB_CONFIG": str(cfg_dir)}),
             ):
                 self.assertEqual(hub_mod.resource_root(), bundle_dir.resolve())
-                # Attempting to point Hub root at the read-only resource dir must fail closed
+                # Attempting to point Hub root at the read-only resource dir OR any subdirectory must fail closed
                 with self.assertRaises(ValueError):
                     hub_mod.Hub(root=bundle_dir, adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
+                with self.assertRaises(ValueError):
+                    hub_mod.Hub(root=bundle_dir / "nested" / "data", adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
+                with self.assertRaises(SystemExit) as cm_sub:
+                    hub_mod.main(["--host", "127.0.0.1", "--port", "0", "--root", str(bundle_dir / "nested")])
+                self.assertNotEqual(cm_sub.exception.code, 0)
+                self.assertFalse((bundle_dir / "nested").exists())
 
                 hub = hub_mod.Hub(
                     root=None,
@@ -165,29 +171,69 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         self.assertFalse((bundle_dir / "worktrees").exists())
 
     def test_windows_startup_and_shutdown_compatibility_paths(self):
-        # 1. On Windows (os.name == "nt"), 0o666 file mode must NOT falsely fail-closed remote_sessions.json
+        import subprocess as sp
+
+        # 1. On Windows (ACL verification not yet implemented), remote_sessions.json MUST stay fail-closed
         win_cfg = self.base / "win_cfg"
         win_cfg.mkdir()
         sf = win_cfg / "remote_sessions.json"
-        sf.write_text('{"sessions": [], "revoked_bearer_hashes": []}\n', encoding="utf-8")
-        os.chmod(sf, 0o644)
-        self.assertTrue(settings_mod._has_private_file_mode(0o100666, os_name="nt"))
+        sf.write_text('{"sessions": [{"sha256": "' + ("a" * 64) + '", "created_at": 1, "expires_at": 9999999999, "last_seen_at": 1}], "revoked_bearer_hashes": []}\n', encoding="utf-8")
+        os.chmod(sf, 0o600)
+        self.assertFalse(settings_mod._has_private_file_mode(0o100666, os_name="nt"))
         self.assertFalse(settings_mod._has_private_file_mode(0o100644, os_name="posix"))
+        self.assertTrue(settings_mod._has_private_file_mode(0o100600, os_name="posix"))
         with mock.patch.object(settings_mod, "_is_windows", return_value=True):
             hashes, fc, reason = settings_mod.load_revoked_bearer_state(win_cfg)
-            self.assertFalse(fc, f"Unexpected fail-closed on Windows mode bits: {reason}")
+            self.assertTrue(fc, "Windows remote credentials must remain fail-closed until ACL verification is implemented")
+            self.assertIn("Windows ACL", reason)
             self.assertEqual(hashes, [])
+            self.assertEqual(settings_mod.load_remote_sessions(win_cfg), {})
 
-        # 2. _terminate_pid_tree on simulated Windows calls taskkill without AttributeError on killpg/SIGKILL
+        # 2. _terminate_pid_tree on simulated Windows checks taskkill returncode (0 -> True, non-zero + kill fail -> False)
         calls = []
         with (
             mock.patch.object(hub_mod, "_is_windows", return_value=True),
-            mock.patch.object(hub_mod.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+            mock.patch.object(
+                hub_mod.subprocess,
+                "run",
+                side_effect=lambda cmd, **kw: (calls.append(cmd), sp.CompletedProcess(cmd, 0, "", ""))[1],
+            ),
         ):
-            hub_mod._terminate_pid_tree(42424)
+            self.assertTrue(hub_mod._terminate_pid_tree(42424))
         self.assertEqual(calls, [["taskkill", "/PID", "42424", "/T", "/F"]])
 
-        # 3. Hub startup (_recover_running) and shutdown (close) with a stale running row succeed on simulated Windows
+        with (
+            mock.patch.object(hub_mod, "_is_windows", return_value=True),
+            mock.patch.object(
+                hub_mod.subprocess,
+                "run",
+                return_value=sp.CompletedProcess(["taskkill"], 128, "", "ERROR: not found"),
+            ),
+            mock.patch.object(hub_mod.os, "kill", side_effect=PermissionError("access denied")),
+        ):
+            self.assertFalse(hub_mod._terminate_pid_tree(42424))
+
+        # 3. DesktopLauncher.stop() on simulated Windows requests graceful CTRL_BREAK_EVENT first, then falls back on timeout
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 51515
+        fake_proc.poll.side_effect = [None, None]
+        fake_proc.wait.side_effect = [sp.TimeoutExpired("hub", 1.0), sp.TimeoutExpired("hub", 3.0), sp.TimeoutExpired("hub", 2.0)]
+        fake_proc.stdout = None
+        fake_proc.stderr = None
+        dl = desktop_launcher.DesktopLauncher(data_dir=self.base / "win_stop_dir", open_browser=False, graceful_timeout=0.1)
+        dl._proc = fake_proc
+        with (
+            mock.patch.object(hub_mod, "_is_windows", return_value=True),
+            mock.patch.object(desktop_launcher.signal, "CTRL_BREAK_EVENT", 21, create=True),
+            mock.patch.object(hub_mod, "_terminate_pid_tree", return_value=False) as mock_tree,
+        ):
+            ok = dl.stop()
+        fake_proc.send_signal.assert_called_once_with(21)
+        mock_tree.assert_called_once_with(51515)
+        self.assertFalse(ok)
+        self.assertFalse(dl.last_cleanup_ok)
+
+        # 4. Hub startup (_recover_running) and shutdown (close) with a stale running row succeed on simulated Windows
         win_root = self.base / "win_root"
         ad = {"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}
         h1 = hub_mod.Hub(win_root, adapters=ad, start_scheduler=False)
@@ -201,7 +247,7 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
 
         with (
             mock.patch.object(hub_mod, "_is_windows", return_value=True),
-            mock.patch.object(hub_mod, "_terminate_pid_tree", side_effect=lambda pid: calls.append(["term", pid])),
+            mock.patch.object(hub_mod, "_terminate_pid_tree", side_effect=lambda pid: (calls.append(["term", pid]), True)[1]),
         ):
             h2 = hub_mod.Hub(win_root, adapters=ad, start_scheduler=False)
             try:
@@ -210,6 +256,165 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
                 self.assertIsNone(row["pid"])
             finally:
                 h2.close()
+
+    def test_frozen_run_server_dispatch_and_single_instance_lock_concurrency_and_stale_recovery(self):
+        import subprocess as sp
+
+        # 1. Real subprocess test of desktop_launcher.py --run-server dispatch (end-to-end, not just mocked)
+        rs_data = self.base / "run_server_data"
+        rs_cfg = self.base / "run_server_cfg"
+        rs_ready = self.base / "run_server_ready.json"
+        env = {**os.environ, "AGENT_HUB_CONFIG": str(rs_cfg), "HUB_TEST_MODE": "1"}
+        proc = sp.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parents[1] / "desktop_launcher.py"),
+                "--run-server",
+                "--host", "127.0.0.1",
+                "--port", "0",
+                "--root", str(rs_data),
+                "--ready-file", str(rs_ready),
+                "--fake-agents",
+            ],
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            info = desktop_launcher.wait_for_ready_file(rs_ready, proc, timeout=10.0)
+            desktop_launcher.wait_for_http_ready(info["url"], proc=proc, timeout=10.0)
+            self.assertTrue(info["url"].startswith("http://127.0.0.1:"))
+            self.assertTrue((rs_data / "hub.sqlite3").is_file())
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        # Also verify frozen _build_child_argv uses --run-server
+        with mock.patch.object(sys, "frozen", True, create=True):
+            dl_f = desktop_launcher.DesktopLauncher(data_dir=rs_data, open_browser=False)
+            argv_f = dl_f._build_child_argv(0, rs_ready)
+            self.assertEqual(argv_f[:2], [sys.executable, "--run-server"])
+
+        # 2. Single-instance lock: stale lock recovery -> verified reuse -> explicit reject -> concurrent race
+        si_data = self.base / "single_inst_data"
+        si_cfg = self.base / "single_inst_cfg"
+        si_data.mkdir()
+        lock_file = si_data / desktop_launcher.DesktopLauncher.LOCK_FILENAME
+
+        # 2a. Stale lock (dead PID) is automatically recovered
+        lock_file.write_text(
+            json.dumps({"launcher_pid": 999999, "server_pid": 999998, "host": "127.0.0.1", "port": 59999, "url": "http://127.0.0.1:59999/"}),
+            encoding="utf-8",
+        )
+        opened1: list[str] = []
+        l1 = desktop_launcher.DesktopLauncher(
+            preferred_port=0,
+            data_dir=si_data,
+            config_dir=si_cfg,
+            open_browser=True,
+            browser_opener=lambda u: opened1.append(u),
+            fake_agents=True,
+            startup_timeout=12.0,
+        )
+        url1 = l1.start()
+        try:
+            self.assertTrue(l1._owns_lock)
+            self.assertFalse(l1.reused_existing)
+            self.assertEqual(opened1, [url1])
+
+            # 2b. Second launcher targeting same normalized dir (via /.) safely reuses verified instance without spawning a 2nd scheduler
+            opened2: list[str] = []
+            l2 = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=si_data / ".",
+                config_dir=si_cfg,
+                open_browser=True,
+                browser_opener=lambda u: opened2.append(u),
+                fake_agents=True,
+                reuse_existing=True,
+                startup_timeout=8.0,
+            )
+            url2 = l2.start()
+            self.assertEqual(url2, url1)
+            self.assertTrue(l2.reused_existing)
+            self.assertFalse(l2._owns_lock)
+            self.assertIsNone(l2._proc)
+            self.assertEqual(opened2, [url1])
+            # Stopping the reusing launcher must NOT kill l1 or remove l1's lockfile
+            l2.stop()
+            self.assertTrue(lock_file.is_file())
+            self.assertTrue(desktop_launcher._http_state_ok(url1))
+
+            # 2c. Third launcher with reuse_existing=False explicitly rejects without spawning a 2nd scheduler
+            l3 = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=si_data,
+                config_dir=si_cfg,
+                open_browser=False,
+                fake_agents=True,
+                reuse_existing=False,
+                startup_timeout=5.0,
+            )
+            with self.assertRaises(desktop_launcher.DesktopInstanceConflictError):
+                l3.start()
+            self.assertIsNone(l3._proc)
+        finally:
+            l1.stop()
+        self.assertFalse(lock_file.exists())
+
+        # 2d. Concurrent startup race on the same data_dir: exactly 1 owner + 1 safe reuse, same port, never 2 schedulers!
+        race_data = self.base / "race_data"
+        race_cfg = self.base / "race_cfg"
+        barrier = threading.Barrier(2)
+        results: list[tuple[desktop_launcher.DesktopLauncher, str | None, Exception | None]] = []
+        res_lock = threading.Lock()
+
+        def worker():
+            dl_r = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=race_data,
+                config_dir=race_cfg,
+                open_browser=False,
+                fake_agents=True,
+                reuse_existing=True,
+                startup_timeout=12.0,
+            )
+            barrier.wait()
+            try:
+                u = dl_r.start()
+                with res_lock:
+                    results.append((dl_r, u, None))
+            except Exception as exc:
+                with res_lock:
+                    results.append((dl_r, None, exc))
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start(); t2.start()
+        t1.join(timeout=20); t2.join(timeout=20)
+        try:
+            self.assertEqual(len(results), 2)
+            for _, _, err in results:
+                self.assertIsNone(err, f"Concurrent launch failed: {err}")
+            owners = [dl for dl, _, _ in results if dl._owns_lock]
+            reusers = [dl for dl, _, _ in results if dl.reused_existing]
+            self.assertEqual(len(owners), 1, "Exactly one concurrent launcher must own the lock & spawn Hub")
+            self.assertEqual(len(reusers), 1, "Second concurrent launcher must reuse the verified live instance")
+            self.assertEqual(results[0][1], results[1][1])
+            self.assertIsNone(reusers[0]._proc)
+        finally:
+            for dl, _, _ in results:
+                dl.stop()
 
     def test_desktop_launcher_contract_conflict_avoidance_readiness_and_scoped_cleanup(self):
         # Start a dummy pre-existing 127.0.0.1 server to simulate an already-running 8787 service

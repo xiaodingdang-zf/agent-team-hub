@@ -67,38 +67,62 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
-def _terminate_pid_tree(pid: int) -> None:
-    """Best-effort cross-platform termination of a managed subprocess tree without raising on missing POSIX APIs."""
+def _is_inside_resource_root(target: Path, res_root: Path) -> bool:
+    t = target.resolve()
+    r = res_root.resolve()
+    return t == r or t.is_relative_to(r)
+
+
+def _terminate_pid_tree(pid: int) -> bool:
+    """Best-effort cross-platform termination of a managed subprocess tree.
+    Returns True only when termination succeeded or the process was already gone;
+    checks taskkill non-zero exit codes instead of treating invocation as success.
+    """
     if not pid or pid <= 0:
-        return
+        return True
     if _is_windows():
         try:
-            subprocess.run(
+            res = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
                 timeout=5,
             )
-            return
-        except (OSError, subprocess.SubprocessError):
-            pass
+            if res.returncode == 0:
+                return True
+            logging.warning(
+                "taskkill failed for pid=%s (rc=%s): %s",
+                pid,
+                res.returncode,
+                (res.stderr or res.stdout or "").strip()[:160],
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("taskkill error for pid=%s: %s", pid, exc)
         try:
             os.kill(pid, signal.SIGTERM)
+            return True
+        except ProcessLookupError:
+            return True
         except OSError:
-            pass
-        return
+            return False
     sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
     if hasattr(os, "killpg"):
         try:
             os.killpg(pid, sigkill)
-            return
-        except (ProcessLookupError, PermissionError, OSError):
-            return
+            return True
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OSError):
+            return False
     try:
         os.kill(pid, sigkill)
+        return True
+    except ProcessLookupError:
+        return True
     except OSError:
-        pass
+        return False
 BOUNDARY = ("You are part of a local agent team. Never log in, upload, publish, delete existing files, "
             "drive a GUI, or start an interactive terminal. All required information is in this prompt; "
             "do not read files or call tools except explicitly permitted image Read; answer directly in text. Unless the task asks otherwise, "
@@ -389,8 +413,8 @@ class Hub:
     def __init__(self, root: Path | None = None, adapters: dict[str, Adapter] | None = None, start_scheduler: bool = True):
         self.resource_root = resource_root()
         self.root = Path(default_runtime_root() if root is None else root).resolve()
-        if getattr(sys, "frozen", False) and self.root == self.resource_root:
-            raise ValueError("Refusing to write runtime data into read-only packaged resource directory")
+        if getattr(sys, "frozen", False) and _is_inside_resource_root(self.root, self.resource_root):
+            raise ValueError("Refusing to write runtime data into read-only packaged resource directory or its subdirectory")
         self.root.mkdir(parents=True, exist_ok=True)
         for d in ("runs", "inbox", "inbox/processed", "inbox/rejected", "logs"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
@@ -5986,7 +6010,7 @@ def _lan_ip() -> str:
         return "127.0.0.1"
 
 
-def main():
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
@@ -5998,7 +6022,7 @@ def main():
     parser.add_argument("--remote-host", default="", help="Specific Tailscale or LAN IPv4 address to bind (0.0.0.0 is forbidden)")
     parser.add_argument("--remote-token", default="", help="Optional Bearer token (>=16 chars) for headless Scheme-1 read/cancel scripts")
     parser.add_argument("--fake-agents", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.host != "127.0.0.1":
         parser.error("Primary admin listener (--host) must remain 127.0.0.1; use --remote with --remote-bind/--remote-host for remote companion access")
     if args.remote_host in ("0.0.0.0", "::", "*"):
@@ -6017,6 +6041,8 @@ def main():
     Handler.remote_bearer_hash = None
     if args.fake_agents and os.environ.get("HUB_TEST_MODE") != "1": parser.error("Fake agents require HUB_TEST_MODE=1")
     runtime_root = (args.root or default_runtime_root()).resolve()
+    if getattr(sys, "frozen", False) and _is_inside_resource_root(runtime_root, resource_root()):
+        parser.error("Refusing to write runtime data into read-only packaged resource directory or its subdirectory")
     log_dir = runtime_root / "logs"; log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(log_dir / "hub.log", maxBytes=2_000_000, backupCount=3)],
                         format="%(asctime)s %(levelname)s %(message)s")
