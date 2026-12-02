@@ -415,9 +415,14 @@ class Hub:
         self.root = Path(default_runtime_root() if root is None else root).resolve()
         if getattr(sys, "frozen", False) and _is_inside_resource_root(self.root, self.resource_root):
             raise ValueError("Refusing to write runtime data into read-only packaged resource directory or its subdirectory")
+        self._instance_id = secrets.token_hex(16)
         self.root.mkdir(parents=True, exist_ok=True)
         for d in ("runs", "inbox", "inbox/processed", "inbox/rejected", "logs"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
+        if getattr(sys, "frozen", False) and not _is_windows():
+            os.chmod(self.root, 0o700)
+            for d in ("runs", "inbox", "inbox/processed", "inbox/rejected", "logs"):
+                os.chmod(self.root / d, 0o700)
         self._is_prod = adapters is None
         if adapters is None:   # production: user settings + custom AIs from ~/.config/agent-team-hub
             self.settings = settings_mod.load()
@@ -463,6 +468,10 @@ class Hub:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=5000")
+        if getattr(sys, "frozen", False) and not _is_windows():
+            for db_f in (self.root / "hub.sqlite3", self.root / "hub.sqlite3-wal", self.root / "hub.sqlite3-shm"):
+                if db_f.exists():
+                    os.chmod(db_f, 0o600)
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS tasks (
           id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, agents TEXT NOT NULL,
@@ -4527,6 +4536,8 @@ class Hub:
         return raw_sess
 
     def _valid_remote_session(self, raw_sess: str, touch: bool = True) -> str | None:
+        if settings_mod._is_windows():
+            return None
         if not raw_sess or len(raw_sess) < 20:
             return None
         sess_hash = hashlib.sha256(raw_sess.encode("utf-8")).hexdigest()
@@ -4551,6 +4562,8 @@ class Hub:
             return matched_key
 
     def _has_session_hash(self, sess_hash: str) -> bool:
+        if settings_mod._is_windows():
+            return False
         if not sess_hash:
             return False
         now_ts = time.time()
@@ -4645,6 +4658,12 @@ class Hub:
             ]
 
     def redeem_pairing_credential(self, ticket: str, code: str, client_ip: str, user_agent: str = "") -> tuple[int, dict, str]:
+        if settings_mod._is_windows():
+            return (
+                403,
+                {"error": "Windows 远程会话文件 ACL 校验尚未实现，远程配对已 fail-closed 禁用 / Remote pairing is disabled (fail-closed) on Windows until ACL verification is implemented"},
+                "",
+            )
         now_m = time.monotonic()
         now_ts = time.time()
         ip_key = str(client_ip or "unknown")
@@ -5199,12 +5218,20 @@ class Hub:
             heartbeat = self.db.execute("SELECT value FROM meta WHERE key='heartbeat'").fetchone()[0]
             queue = self.db.execute("SELECT count(*) FROM messages WHERE status='queued'").fetchone()[0]
             live = [v for v in self._live.values() if not task_id or v.get("task_id") == task_id]
-            return {"agents": agents, "tasks": tasks, "messages": messages, "heartbeat": heartbeat, "queue": queue, "file_labels": file_labels,
-                    "live": live, "schedules": self.list_schedules(), "personas": dict(self.settings.get("personas") or {}),
-                    "limits": {"max_discuss_agents": self._max_discuss_agents(), "max_task_agents": self._max_task_agents(), "max_rework": self._max_rework()},
-                    "remote_active": self._remote_server is not None,
-                    "viewer_role": "remote" if viewer_role == "remote" else "local",
-                    "owner_name": self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]}
+            res = {"agents": agents, "tasks": tasks, "messages": messages, "heartbeat": heartbeat, "queue": queue, "file_labels": file_labels,
+                   "live": live, "schedules": self.list_schedules(), "personas": dict(self.settings.get("personas") or {}),
+                   "limits": {"max_discuss_agents": self._max_discuss_agents(), "max_task_agents": self._max_task_agents(), "max_rework": self._max_rework()},
+                   "remote_active": self._remote_server is not None,
+                   "viewer_role": "remote" if viewer_role == "remote" else "local",
+                   "owner_name": self.settings.get("owner_name") or settings_mod.DEFAULTS["owner_name"]}
+            if viewer_role != "remote":
+                res["instance_meta"] = {
+                    "service": "agent-team-hub",
+                    "instance_id": self._instance_id,
+                    "pid": os.getpid(),
+                    "data_dir": str(self.root),
+                }
+            return res
 
     def close(self):
         self.stop_event.set()
@@ -6044,8 +6071,14 @@ def main(argv: list[str] | None = None):
     if getattr(sys, "frozen", False) and _is_inside_resource_root(runtime_root, resource_root()):
         parser.error("Refusing to write runtime data into read-only packaged resource directory or its subdirectory")
     log_dir = runtime_root / "logs"; log_dir.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(log_dir / "hub.log", maxBytes=2_000_000, backupCount=3)],
+    if getattr(sys, "frozen", False) and not _is_windows():
+        os.chmod(runtime_root, 0o700)
+        os.chmod(log_dir, 0o700)
+    log_file = log_dir / "hub.log"
+    logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(log_file, maxBytes=2_000_000, backupCount=3)],
                         format="%(asctime)s %(levelname)s %(message)s")
+    if getattr(sys, "frozen", False) and not _is_windows() and log_file.exists():
+        os.chmod(log_file, 0o600)
     adapters = None
     if args.fake_agents:
         fake = str(resource_root() / "tests" / "fake_agent.py")
@@ -6106,6 +6139,7 @@ def main(argv: list[str] | None = None):
                         "port": server.server_port,
                         "url": f"http://127.0.0.1:{server.server_port}/",
                         "root": str(runtime_root),
+                        "instance_id": hub._instance_id,
                     },
                     ensure_ascii=False,
                 ),

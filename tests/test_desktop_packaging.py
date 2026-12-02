@@ -471,6 +471,276 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             pre_srv.shutdown()
             pre_srv.server_close()
 
+    def test_stale_lock_race_identity_verification_frozen_perms_and_windows_remote_fail_closed(self):
+        import hashlib
+        import http.client
+
+        # --- 1. Controlled-interleaving concurrent stale-lock recovery & owner-checked release ---
+        race_dir = self.base / "stale_race_dir"
+        race_cfg = self.base / "stale_race_cfg"
+        race_dir.mkdir()
+        lock_p = race_dir / desktop_launcher.DesktopLauncher.LOCK_FILENAME
+        lock_p.write_text(
+            json.dumps({
+                "lock_token": "stale_tok_dead_0",
+                "launcher_pid": 999999,
+                "server_pid": 999998,
+                "instance_id": "deadinst",
+                "host": "127.0.0.1",
+                "port": 59998,
+                "url": "http://127.0.0.1:59998/",
+                "data_dir": str(race_dir.resolve()),
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(lock_p, 0o600)
+
+        reclaim_barrier = threading.Barrier(2)
+        entered = [0]
+        ent_lock = threading.Lock()
+
+        def sync_before_reclaim():
+            with ent_lock:
+                if entered[0] < 2:
+                    entered[0] += 1
+                    should_wait = True
+                else:
+                    should_wait = False
+            if should_wait:
+                reclaim_barrier.wait(timeout=5.0)
+
+        race_res: list[tuple[desktop_launcher.DesktopLauncher, str | None, Exception | None]] = []
+        r_lock = threading.Lock()
+
+        def stale_worker():
+            dl = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=race_dir,
+                config_dir=race_cfg,
+                open_browser=False,
+                fake_agents=True,
+                reuse_existing=True,
+                startup_timeout=12.0,
+                on_before_reclaim=sync_before_reclaim,
+            )
+            try:
+                u = dl.start()
+                with r_lock:
+                    race_res.append((dl, u, None))
+            except Exception as exc:
+                with r_lock:
+                    race_res.append((dl, None, exc))
+
+        th1 = threading.Thread(target=stale_worker)
+        th2 = threading.Thread(target=stale_worker)
+        th1.start(); th2.start()
+        th1.join(timeout=20); th2.join(timeout=20)
+        try:
+            self.assertEqual(len(race_res), 2)
+            for _, _, err in race_res:
+                self.assertIsNone(err, f"Controlled stale-lock race failed: {err}")
+            owners = [dl for dl, _, _ in race_res if dl._owns_lock]
+            reusers = [dl for dl, _, _ in race_res if dl.reused_existing]
+            self.assertEqual(len(owners), 1, "At most ONE launcher may reclaim stale lock and start a scheduler")
+            self.assertEqual(len(reusers), 1, "Second launcher must NOT delete the new lock and must safely reuse")
+            self.assertEqual(race_res[0][1], race_res[1][1])
+            self.assertIsNone(reusers[0]._proc)
+            # Lockfile stays 0o600 AFTER atomic replacement!
+            self.assertEqual(lock_p.stat().st_mode & 0o777, 0o600)
+
+            # Owner-checked release: a launcher with a different lock_token MUST NOT delete the live owner's lock
+            impostor = desktop_launcher.DesktopLauncher(data_dir=race_dir, open_browser=False)
+            impostor._owns_lock = True
+            impostor._release_instance_lock()
+            self.assertTrue(lock_p.is_file(), "Non-owner launcher must never delete current owner's lockfile")
+        finally:
+            for dl, _, _ in race_res:
+                dl.stop()
+
+        # --- 2. Service identity & data_dir verification negative tests (unrelated 200 & PID reuse) ---
+        unrel_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DummyPreexistingHandler)
+        unrel_port = unrel_srv.server_port
+        threading.Thread(target=unrel_srv.serve_forever, daemon=True).start()
+        try:
+            unrel_dir = self.base / "unrel_dir"
+            unrel_dir.mkdir()
+            (unrel_dir / desktop_launcher.DesktopLauncher.LOCK_FILENAME).write_text(
+                json.dumps({
+                    "lock_token": "tok_unrel",
+                    "launcher_pid": os.getpid(),
+                    "server_pid": os.getpid(),
+                    "instance_id": "expected_hub_id_1234",
+                    "host": "127.0.0.1",
+                    "port": unrel_port,
+                    "url": f"http://127.0.0.1:{unrel_port}/",
+                    "data_dir": str(unrel_dir.resolve()),
+                }),
+                encoding="utf-8",
+            )
+            dl_unrel = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=unrel_dir,
+                open_browser=False,
+                fake_agents=True,
+                reuse_existing=True,
+                startup_timeout=0.4,
+            )
+            with self.assertRaises(desktop_launcher.DesktopInstanceConflictError):
+                dl_unrel.start()
+            self.assertFalse(dl_unrel.reused_existing)
+            self.assertIsNone(dl_unrel._proc)
+        finally:
+            unrel_srv.shutdown()
+            unrel_srv.server_close()
+
+        other_dir = self.base / "other_hub_dir"
+        other_cfg = self.base / "other_hub_cfg"
+        dl_other = desktop_launcher.DesktopLauncher(
+            preferred_port=0,
+            data_dir=other_dir,
+            config_dir=other_cfg,
+            open_browser=False,
+            fake_agents=True,
+            startup_timeout=12.0,
+        )
+        other_url = dl_other.start()
+        try:
+            pid_reuse_dir = self.base / "pid_reuse_target_dir"
+            pid_reuse_dir.mkdir()
+            (pid_reuse_dir / desktop_launcher.DesktopLauncher.LOCK_FILENAME).write_text(
+                json.dumps({
+                    "lock_token": "tok_reused",
+                    "launcher_pid": 999997,
+                    "server_pid": dl_other.child_pid,
+                    "instance_id": "stale_old_instance_id",
+                    "host": "127.0.0.1",
+                    "port": dl_other.actual_port,
+                    "url": other_url,
+                    "data_dir": str(pid_reuse_dir.resolve()),
+                }),
+                encoding="utf-8",
+            )
+            dl_spoof = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=pid_reuse_dir,
+                open_browser=False,
+                fake_agents=True,
+                reuse_existing=True,
+                startup_timeout=0.4,
+            )
+            with self.assertRaises(desktop_launcher.DesktopInstanceConflictError):
+                dl_spoof.start()
+            self.assertFalse(dl_spoof.reused_existing)
+            self.assertIsNone(dl_spoof._proc)
+        finally:
+            dl_other.stop()
+
+        # --- 3. Packaged/frozen POSIX private permissions (0700/0600) vs untouched source-mode permissions ---
+        bundle_dir = self.base / "perm_bundle"
+        (bundle_dir / "static").mkdir(parents=True)
+        (bundle_dir / "static" / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+        frozen_data = self.base / "frozen_priv_data"
+        with (
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.object(sys, "_MEIPASS", str(bundle_dir), create=True),
+            mock.patch.dict(os.environ, {"AGENT_HUB_DATA_DIR": str(frozen_data), "AGENT_HUB_CONFIG": str(self.base / "f_cfg")}),
+        ):
+            fh = hub_mod.Hub(root=None, adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
+            try:
+                self.assertEqual(frozen_data.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((frozen_data / "logs").stat().st_mode & 0o777, 0o700)
+                self.assertEqual((frozen_data / "hub.sqlite3").stat().st_mode & 0o777, 0o600)
+            finally:
+                fh.close()
+
+        # Source mode MUST NOT silently chmod an existing 0o755 directory
+        src_data = self.base / "src_mode_dir"
+        src_data.mkdir()
+        os.chmod(src_data, 0o755)
+        sh = hub_mod.Hub(root=src_data, adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
+        try:
+            self.assertEqual(src_data.stat().st_mode & 0o777, 0o755)
+        finally:
+            sh.close()
+
+        # --- 4. Windows ACL unimplemented: pairing, old Cookie, new Cookie, and Bearer ALL 403; local 127.0.0.1 200 ---
+        win_rem_root = self.base / "win_rem_root"
+        win_rem_cfg = self.base / "win_rem_cfg"
+        win_rem_cfg.mkdir()
+
+        def req(port: int, method: str, path: str, headers: dict[str, str] | None = None, body: str = "") -> int:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            c.request(method, path, body=body.encode("utf-8") if body else None, headers=headers or {})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            return r.status
+
+        with mock.patch.dict(os.environ, {"AGENT_HUB_CONFIG": str(win_rem_cfg), "HUB_REMOTE_LOOPBACK": "1"}):
+            # First create a persisted old Cookie session on disk (simulating pre-existing session file)
+            seed_hub = hub_mod.Hub(win_rem_root, adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
+            try:
+                old_raw = seed_hub._issue_remote_session(user_agent="Safari/17")
+            finally:
+                seed_hub.close()
+            old_ck = f"ath_session={old_raw}"
+
+            # Now start Hub under simulated Windows (ACL unimplemented -> all remote credentials fail-closed)
+            with (
+                mock.patch.object(settings_mod, "_is_windows", return_value=True),
+                mock.patch.object(hub_mod, "_is_windows", return_value=True),
+            ):
+                wh = hub_mod.Hub(win_rem_root, adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
+                LocalH = type("WinLocalH", (hub_mod.Handler,), {"hub": wh, "remote_token": None, "_remote_listener": False, "log_message": lambda *a: None})
+                lsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalH)
+                lport = lsrv.server_port
+                threading.Thread(target=lsrv.serve_forever, daemon=True).start()
+                try:
+                    self.assertTrue(wh._bearer_revocation_fail_closed)
+                    b_tok = "win_failclosed_bearer_secret_1234"
+                    b_hash = hashlib.sha256(b_tok.encode("utf-8")).hexdigest()
+                    rport = wh._sync_remote_server(True, 0, bind_mode="loopback", bind_host="127.0.0.1", bearer_hash=b_hash)
+                    pair_cred = wh._ensure_pairing_credential(refresh=True)
+
+                    # Local 127.0.0.1 basic startup & API works normally (200)
+                    self.assertEqual(req(lport, "GET", "/api/state"), 200)
+                    # Pairing POST is rejected (403)
+                    self.assertEqual(
+                        req(
+                            rport,
+                            "POST",
+                            "/api/remote/pair",
+                            headers={
+                                "Host": f"127.0.0.1:{rport}",
+                                "Origin": f"http://127.0.0.1:{rport}",
+                                "Content-Type": "application/json",
+                                "X-ATH-Requested-With": "web",
+                            },
+                            body=json.dumps({"code": pair_cred["code_display"]}),
+                        ),
+                        403,
+                    )
+                    # Old Cookie returns 403
+                    self.assertEqual(
+                        req(rport, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rport}", "Cookie": old_ck}),
+                        403,
+                    )
+                    # New Cookie returns 403
+                    new_ck = "ath_session=brand_new_uncertified_cookie_value_123456"
+                    self.assertEqual(
+                        req(rport, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rport}", "Cookie": new_ck}),
+                        403,
+                    )
+                    # CLI Bearer returns 403
+                    self.assertEqual(
+                        req(rport, "GET", "/api/state", headers={"Host": f"127.0.0.1:{rport}", "Authorization": f"Bearer {b_tok}"}),
+                        403,
+                    )
+                finally:
+                    lsrv.shutdown()
+                    lsrv.server_close()
+                    wh.close()
+
 
 if __name__ == "__main__":
     unittest.main()
