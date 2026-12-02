@@ -1112,6 +1112,11 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
                 p.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 pass
+            if p.stdout is not None:
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass
         return {
             "ran": True,
             "passed": False,

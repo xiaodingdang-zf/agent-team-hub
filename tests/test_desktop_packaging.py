@@ -1139,6 +1139,32 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             _, fc_win, _ = settings_mod.load_revoked_bearer_state(self.base)
             self.assertTrue(fc_win)
 
+    def test_stage_2c_portable_build_spec_and_fixed_runner_workflow(self):
+        import importlib.util
+
+        repo = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("build_portable", repo / "packaging" / "build_portable.py")
+        assert spec and spec.loader
+        bp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bp)
+
+        cmd = bp.build_pyinstaller_cmd(self.base / "dist", self.base / "work")
+        self.assertIn("--onedir", cmd)
+        self.assertNotIn("--onefile", cmd)
+        cmd_str = " ".join(cmd)
+        self.assertIn("static", cmd_str)
+        self.assertIn("config", cmd_str)
+        self.assertIn("fake_agent.py", cmd_str)
+        for mod in ("claude_read_guard", "minimax_worker", "openai_worker", "hub", "desktop_launcher"):
+            self.assertIn(mod, cmd)
+
+        wf = (repo / ".github" / "workflows" / "portable-desktop.yml").read_text(encoding="utf-8")
+        for fixed_runner in ("macos-15", "windows-2025", "ubuntu-24.04"):
+            self.assertIn(fixed_runner, wf)
+        for forbidden in ("macos-14", "macos-latest", "windows-latest", "ubuntu-latest", "create-dmg", "appimagetool", "iscc", "gh release"):
+            self.assertNotIn(forbidden, wf)
+        self.assertIn("smoke_verify_portable.py", wf)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -193,7 +193,9 @@ class Adapter:
         self.name, self.command, self.timeout = name, command, timeout
 
     def check(self) -> tuple[str, str]:
-        if not self.command or not shutil.which(self.command[0]):
+        if self.command and len(self.command) >= 3 and self.command[0] == sys.executable and self.command[1] == "--run-worker":
+            return "available", f"frozen worker ({self.command[2]})"
+        if not self.command or not (shutil.which(self.command[0]) or Path(self.command[0]).is_file()):
             return ("unavailable" if self.name == "gemini" or self.command is not None else "manual"), "No non-interactive entry"
         try:
             p = subprocess.run([self.command[0], "--version"], stdin=subprocess.DEVNULL,

@@ -11,6 +11,9 @@ backups/
 
 # 本机环境与个人文件
 .venv/
+.build-venv/
+build/
+dist/
 __pycache__/
 *.pyc
 .omx/

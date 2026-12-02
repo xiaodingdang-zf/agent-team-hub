@@ -1,0 +1,97 @@
+name: Portable Desktop Bundles
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "hub.py"
+      - "desktop_launcher.py"
+      - "adapters.py"
+      - "settings.py"
+      - "git_ops.py"
+      - "extras.py"
+      - "providers.py"
+      - "minimax_worker.py"
+      - "openai_worker.py"
+      - "claude_read_guard.py"
+      - "static/**"
+      - "config/**"
+      - "packaging/**"
+      - "pyproject.toml"
+      - ".github/workflows/portable-desktop.yml"
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows-unit-tests:
+    name: Windows Real-Runner Unit Tests (windows-2025)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Configure git identity for isolated worktree tests
+        shell: pwsh
+        run: |
+          git config --global user.name "CI Test"
+          git config --global user.email "ci@localhost"
+      - name: Run desktop, verify_cmd, task execution & cancel cleanup tests on Windows
+        shell: pwsh
+        run: |
+          python -W default -m unittest -v tests/test_desktop_packaging.py
+
+  build-portable:
+    name: Build & Smoke (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS arm64
+            os: macos-15
+            ext: tar.gz
+          - label: Windows x64
+            os: windows-2025
+            ext: zip
+          - label: Linux x64
+            os: ubuntu-24.04
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Create isolated build venv and install PyInstaller (build-time only)
+        shell: bash
+        run: |
+          python -m venv .build-venv
+          if [ -f .build-venv/Scripts/python.exe ]; then
+            PY=".build-venv/Scripts/python.exe"
+          else
+            PY=".build-venv/bin/python"
+          fi
+          "$PY" -m pip install --upgrade pip "pyinstaller>=6.10,<7"
+      - name: Build native PyInstaller --onedir portable archive & SHA-256
+        shell: bash
+        run: |
+          if [ -f .build-venv/Scripts/python.exe ]; then
+            PY=".build-venv/Scripts/python.exe"
+          else
+            PY=".build-venv/bin/python"
+          fi
+          "$PY" packaging/build_portable.py --out-dir dist --work-dir build/pyinstaller
+      - name: Smoke-verify extracted portable bundle (must fail CI on any error)
+        shell: bash
+        run: |
+          ARCHIVE=$(ls dist/agent-team-hub-*-portable.${{ matrix.ext }})
+          python packaging/smoke_verify_portable.py "$ARCHIVE"
+      - name: Upload portable archive & SHA-256 artifact (no release publish)
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-${{ matrix.os }}
+          path: |
+            dist/agent-team-hub-*-portable.${{ matrix.ext }}
+            dist/agent-team-hub-*-portable.${{ matrix.ext }}.sha256
+          if-no-files-found: error

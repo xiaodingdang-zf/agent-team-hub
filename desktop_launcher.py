@@ -535,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(raw) >= 2 and raw[0] == "--run-worker":
         return dispatch_worker(raw[1], raw[2:])
     parser = argparse.ArgumentParser(description="Launch Agent Team Hub desktop session on 127.0.0.1")
+    parser.add_argument("--version", action="version", version="agent-team-hub")
     parser.add_argument("--port", type=int, default=8787, help="Preferred 127.0.0.1 port (auto-falls back if occupied)")
     parser.add_argument("--root", type=Path, default=None, help="Writable runtime data directory (defaults to OS user data dir)")
     parser.add_argument("--no-browser", action="store_true", help="Do not open the system browser after startup")
