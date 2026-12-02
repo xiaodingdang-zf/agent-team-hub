@@ -359,7 +359,13 @@ class Hub:
         self._pair_state: dict | None = None
         self._pair_rate: dict[str, list[float]] = {}
         self._remote_sessions: dict[str, dict] = settings_mod.load_remote_sessions(self._sessions_dir())
-        self._revoked_bearer_hashes: list[str] = settings_mod.load_revoked_bearer_hashes(self._sessions_dir())
+        (
+            self._revoked_bearer_hashes,
+            self._bearer_revocation_fail_closed,
+            self._bearer_revocation_reason,
+        ) = settings_mod.load_revoked_bearer_state(self._sessions_dir())
+        if self._bearer_revocation_fail_closed:
+            logging.warning("CLI Bearer revocation fail-closed active: %s", self._bearer_revocation_reason)
         self._sessions_dirty_at: float = 0.0
         self.db = sqlite3.connect(self.root / "hub.sqlite3", check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -4348,16 +4354,22 @@ class Hub:
             self._remote_sessions,
             self._sessions_dir(),
             revoked_bearer_hashes=self._revoked_bearer_hashes,
+            revoked_bearer_overflow=self._bearer_revocation_fail_closed,
         )
+        self._sessions_dirty_at = time.monotonic()
 
     def _is_bearer_revoked(self, digest: str | None) -> bool:
         d = str(digest or "").strip().lower()
         if not d:
             return False
         with self.lock:
+            if self._bearer_revocation_fail_closed:
+                return True
             return any(hmac.compare_digest(d, r) for r in self._revoked_bearer_hashes)
 
     def _current_remote_bearer_hash_locked(self) -> str | None:
+        if self._bearer_revocation_fail_closed:
+            return None
         bh = self._remote_bearer_hash
         if not bh and self._remote_server is not None:
             cls = self._remote_server.RequestHandlerClass
@@ -4367,7 +4379,6 @@ class Hub:
         if bh and any(hmac.compare_digest(bh, r) for r in self._revoked_bearer_hashes):
             return None
         return bh
-        self._sessions_dirty_at = time.monotonic()
 
     def _prune_expired_sessions_locked(self, now_ts: float) -> bool:
         expired = [
@@ -4507,8 +4518,15 @@ class Hub:
             cur_bh = self._current_remote_bearer_hash_locked()
             if cur_bh:
                 if not any(hmac.compare_digest(cur_bh, r) for r in self._revoked_bearer_hashes):
-                    self._revoked_bearer_hashes.append(cur_bh)
-                    self._revoked_bearer_hashes = self._revoked_bearer_hashes[-64:]
+                    if len(self._revoked_bearer_hashes) >= settings_mod.MAX_REVOKED_BEARER_HASHES:
+                        self._bearer_revocation_fail_closed = True
+                        self._bearer_revocation_reason = (
+                            f"revoked CLI Bearer ledger reached max capacity ({settings_mod.MAX_REVOKED_BEARER_HASHES}); "
+                            "CLI Bearer auth locked fail-closed to prevent evicting historical revocations"
+                        )
+                        logging.warning("%s", self._bearer_revocation_reason)
+                    else:
+                        self._revoked_bearer_hashes.append(cur_bh)
                 n += 1
             self._remote_bearer_hash = None
             if self._remote_server is not None:
@@ -5945,12 +5963,20 @@ def main():
         Handler.hub = hub
         if args.remote:
             if bearer_hash and hub._is_bearer_revoked(bearer_hash):
-                print(
-                    "[Agent Team Hub] Warning: --remote-token matches a previously revoked credential (revoke_all) "
-                    "and was NOT activated. Replace --remote-token with a new secret (>=16 chars) to re-enable CLI Bearer auth.",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if hub._bearer_revocation_fail_closed:
+                    print(
+                        f"[Agent Team Hub] Warning: CLI --remote-token was NOT activated (fail-closed): "
+                        f"{hub._bearer_revocation_reason}. Inspect/reset remote_sessions.json and rotate --remote-token.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "[Agent Team Hub] Warning: --remote-token matches a previously revoked credential (revoke_all) "
+                        "and was NOT activated. Replace --remote-token with a new secret (>=16 chars) to re-enable CLI Bearer auth.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             try:
                 rport = hub._sync_remote_server(
                     True,

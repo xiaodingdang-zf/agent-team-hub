@@ -107,33 +107,69 @@ def load_remote_sessions(custom_dir: Path | None = None, now_ts: float | None = 
     return out
 
 
-def load_revoked_bearer_hashes(custom_dir: Path | None = None) -> list[str]:
+MAX_REVOKED_BEARER_HASHES = 64
+
+
+def load_revoked_bearer_state(custom_dir: Path | None = None) -> tuple[list[str], bool, str]:
+    """Return (revoked_hashes, fail_closed, reason).
+    Distinguishes first-install missing file (fail_closed=False) from an existing file with
+    wrong permissions, unreadable error, corrupt JSON, malformed entries, or overflow (fail_closed=True).
+    """
     p = remote_sessions_file(custom_dir)
     try:
-        st = p.stat()
-        if not p.is_file() or (st.st_mode & 0o777) != 0o600:
-            return []
+        st = p.lstat()
+    except FileNotFoundError:
+        return [], False, ""
+    except OSError as exc:
+        return [], True, f"remote_sessions.json cannot be stat'd ({exc}); CLI Bearer auth fail-closed"
+    if not p.is_file():
+        return [], True, "remote_sessions.json is not a regular file; CLI Bearer auth fail-closed"
+    mode = st.st_mode & 0o777
+    if mode != 0o600:
+        return [], True, f"remote_sessions.json has insecure permissions {oct(mode)} (expected 0o600); CLI Bearer auth fail-closed"
+    try:
         raw = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    items = raw.get("revoked_bearer_hashes") if isinstance(raw, dict) else None
-    if not isinstance(items, list):
-        return []
+    except (OSError, ValueError) as exc:
+        return [], True, f"remote_sessions.json is unreadable or corrupted ({exc}); CLI Bearer auth fail-closed"
+    if not isinstance(raw, dict):
+        return [], True, "remote_sessions.json root is not a JSON object; CLI Bearer auth fail-closed"
+    overflow = bool(raw.get("revoked_bearer_overflow"))
     out: list[str] = []
-    seen: set[str] = set()
-    for it in items:
-        d = str(it or "").strip().lower()
-        if len(d) != 64 or any(c not in "0123456789abcdef" for c in d) or d in seen:
-            continue
-        seen.add(d)
-        out.append(d)
-    return out[-64:]
+    if "revoked_bearer_hashes" in raw:
+        items = raw.get("revoked_bearer_hashes")
+        if not isinstance(items, list):
+            return [], True, "remote_sessions.json has malformed revoked_bearer_hashes; CLI Bearer auth fail-closed"
+        seen: set[str] = set()
+        for it in items:
+            if not isinstance(it, str):
+                return [], True, "remote_sessions.json has non-string revoked_bearer_hashes entry; CLI Bearer auth fail-closed"
+            d = it.strip().lower()
+            if len(d) != 64 or any(c not in "0123456789abcdef" for c in d):
+                return [], True, "remote_sessions.json has invalid SHA-256 entry in revoked_bearer_hashes; CLI Bearer auth fail-closed"
+            if d in seen:
+                continue
+            seen.add(d)
+            out.append(d)
+    if overflow or len(out) > MAX_REVOKED_BEARER_HASHES:
+        return (
+            out[:MAX_REVOKED_BEARER_HASHES],
+            True,
+            f"revoked CLI Bearer ledger reached/exceeded max capacity ({MAX_REVOKED_BEARER_HASHES}); "
+            "CLI Bearer auth fail-closed to prevent evicting historical revocations",
+        )
+    return out, False, ""
+
+
+def load_revoked_bearer_hashes(custom_dir: Path | None = None) -> list[str]:
+    hashes, _, _ = load_revoked_bearer_state(custom_dir)
+    return hashes
 
 
 def save_remote_sessions(
     sessions: dict[str, dict],
     custom_dir: Path | None = None,
     revoked_bearer_hashes: list[str] | None = None,
+    revoked_bearer_overflow: bool | None = None,
 ) -> None:
     clean_list = []
     for digest, it in list(sessions.items())[:32]:
@@ -147,7 +183,13 @@ def save_remote_sessions(
             "last_seen_at": float(it["last_seen_at"]),
             "label": str(it.get("label") or "Remote Device")[:60],
         })
-    raw_revoked = load_revoked_bearer_hashes(custom_dir) if revoked_bearer_hashes is None else revoked_bearer_hashes
+    if revoked_bearer_hashes is None or revoked_bearer_overflow is None:
+        disk_hashes, disk_fc, _ = load_revoked_bearer_state(custom_dir)
+        raw_revoked = disk_hashes if revoked_bearer_hashes is None else revoked_bearer_hashes
+        overflow_flag = disk_fc if revoked_bearer_overflow is None else bool(revoked_bearer_overflow)
+    else:
+        raw_revoked = revoked_bearer_hashes
+        overflow_flag = bool(revoked_bearer_overflow)
     clean_revoked: list[str] = []
     seen_rev: set[str] = set()
     for d in raw_revoked:
@@ -156,9 +198,14 @@ def save_remote_sessions(
             continue
         seen_rev.add(ds)
         clean_revoked.append(ds)
+    if len(clean_revoked) > MAX_REVOKED_BEARER_HASHES:
+        clean_revoked = clean_revoked[:MAX_REVOKED_BEARER_HASHES]
+        overflow_flag = True
     payload: dict = {"sessions": clean_list}
     if clean_revoked:
-        payload["revoked_bearer_hashes"] = clean_revoked[-64:]
+        payload["revoked_bearer_hashes"] = clean_revoked
+    if overflow_flag:
+        payload["revoked_bearer_overflow"] = True
     _write_private(
         remote_sessions_file(custom_dir),
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",

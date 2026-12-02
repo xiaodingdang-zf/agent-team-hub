@@ -1349,6 +1349,235 @@ console.log(JSON.stringify(report));
         finally:
             stop_cli(p3)
 
+    def test_revocation_ledger_fail_closed_capacity_and_session_dirty_throttle(self):
+        import hashlib
+        import socket
+        import subprocess
+        import settings as settings_mod
+
+        def free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        def run_cli_bearer_check(cfg_dir: Path, root_dir: Path, tok: str) -> tuple[int, dict, str]:
+            lp, rp = free_port(), free_port()
+            env = {
+                **os.environ,
+                "AGENT_HUB_CONFIG": str(cfg_dir),
+                "HUB_TEST_MODE": "1",
+                "HUB_REMOTE_LOOPBACK": "1",
+            }
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parents[1] / "hub.py"),
+                    "--port", str(lp),
+                    "--root", str(root_dir),
+                    "--fake-agents",
+                    "--remote",
+                    "--remote-bind", "loopback",
+                    "--remote-host", "127.0.0.1",
+                    "--remote-port", str(rp),
+                    "--remote-token", tok,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                deadline = time.monotonic() + 8.0
+                started = False
+                while time.monotonic() < deadline:
+                    try:
+                        if self._http(lp, "GET", "/api/state")[0] == 200:
+                            started = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                self.assertTrue(started, "CLI hub failed to start")
+                sc_b, _, _ = self._http(
+                    rp,
+                    "GET",
+                    "/api/state",
+                    headers={"Host": f"127.0.0.1:{rp}", "Authorization": f"Bearer {tok}"},
+                )
+                rem_st = json.loads(self._http(lp, "GET", "/api/remote")[2])
+            finally:
+                proc.terminate()
+                try:
+                    _, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, err = proc.communicate(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            return sc_b, rem_st, err
+
+        # --- 1. First-install missing file allows Bearer; wrong-mode / unreadable / corrupt JSON MUST fail closed ---
+        fresh_tok = "fresh_cli_bearer_secret_12345678"
+        c_fresh = self.base / "cfg_fresh"
+        r_fresh = self.base / "root_fresh"
+        c_fresh.mkdir()
+        r_fresh.mkdir()
+        sc_ok, st_ok, _ = run_cli_bearer_check(c_fresh, r_fresh, fresh_tok)
+        self.assertEqual(sc_ok, 200)
+        self.assertTrue(st_ok["bearer_active"])
+
+        # 1a. Wrong permissions (0644) -> fail-closed (403 + stderr warning)
+        c_perm = self.base / "cfg_bad_perm"
+        r_perm = self.base / "root_bad_perm"
+        c_perm.mkdir()
+        r_perm.mkdir()
+        sf_perm = c_perm / "remote_sessions.json"
+        sf_perm.write_text('{"sessions": []}\n', encoding="utf-8")
+        os.chmod(sf_perm, 0o644)
+        sc_p, st_p, err_p = run_cli_bearer_check(c_perm, r_perm, fresh_tok)
+        self.assertEqual(sc_p, 403)
+        self.assertFalse(st_p["bearer_active"])
+        self.assertIn("fail-closed", err_p)
+        self.assertIn("0o644", err_p)
+
+        # 1b. Corrupt JSON (even with 0600) -> fail-closed (403 + stderr warning)
+        c_corrupt = self.base / "cfg_corrupt"
+        r_corrupt = self.base / "root_corrupt"
+        c_corrupt.mkdir()
+        r_corrupt.mkdir()
+        sf_corrupt = c_corrupt / "remote_sessions.json"
+        sf_corrupt.write_text("{corrupt json", encoding="utf-8")
+        os.chmod(sf_corrupt, 0o600)
+        sc_c, st_c, err_c = run_cli_bearer_check(c_corrupt, r_corrupt, fresh_tok)
+        self.assertEqual(sc_c, 403)
+        self.assertFalse(st_c["bearer_active"])
+        self.assertIn("fail-closed", err_c)
+
+        # 1c. Unreadable file (0000) -> fail-closed (403 + stderr warning)
+        c_unr = self.base / "cfg_unreadable"
+        r_unr = self.base / "root_unreadable"
+        c_unr.mkdir()
+        r_unr.mkdir()
+        sf_unr = c_unr / "remote_sessions.json"
+        sf_unr.write_text('{"sessions": []}\n', encoding="utf-8")
+        os.chmod(sf_unr, 0o000)
+        try:
+            sc_u, st_u, err_u = run_cli_bearer_check(c_unr, r_unr, fresh_tok)
+            self.assertEqual(sc_u, 403)
+            self.assertFalse(st_u["bearer_active"])
+            self.assertIn("fail-closed", err_u)
+        finally:
+            os.chmod(sf_unr, 0o600)
+
+        # 1d. Malformed revoked_bearer_hashes entry -> fail-closed
+        c_mal = self.base / "cfg_malformed"
+        r_mal = self.base / "root_malformed"
+        c_mal.mkdir()
+        r_mal.mkdir()
+        sf_mal = c_mal / "remote_sessions.json"
+        sf_mal.write_text('{"sessions": [], "revoked_bearer_hashes": ["not-a-sha256"]}\n', encoding="utf-8")
+        os.chmod(sf_mal, 0o600)
+        _, fc_mal, _ = settings_mod.load_revoked_bearer_state(c_mal)
+        self.assertTrue(fc_mal)
+
+        # --- 2. Bounded capacity (64 entries): NEVER silently evict oldest revoked hash; overflow -> fail-closed ---
+        c_cap = self.base / "cfg_cap"
+        r_cap = self.base / "root_cap"
+        c_cap.mkdir()
+        r_cap.mkdir()
+        oldest_tok = "oldest_revoked_bearer_0000000000"
+        oldest_h = hashlib.sha256(oldest_tok.encode("utf-8")).hexdigest()
+        seeded_64 = [oldest_h] + [
+            hashlib.sha256(f"revoked_tok_{i:04d}_padding_secret".encode("utf-8")).hexdigest()
+            for i in range(1, settings_mod.MAX_REVOKED_BEARER_HASHES)
+        ]
+        self.assertEqual(len(seeded_64), settings_mod.MAX_REVOKED_BEARER_HASHES)
+        settings_mod.save_remote_sessions({}, c_cap, revoked_bearer_hashes=seeded_64, revoked_bearer_overflow=False)
+
+        with mock.patch.dict(os.environ, {"AGENT_HUB_CONFIG": str(c_cap), "HUB_REMOTE_LOOPBACK": "1"}):
+            cap_hub = Hub(r_cap, adapters=dict(self.hub.adapters), start_scheduler=False)
+            try:
+                self.assertFalse(cap_hub._bearer_revocation_fail_closed)
+                self.assertTrue(cap_hub._is_bearer_revoked(oldest_h))
+                tok_65 = "sixty_fifth_cli_bearer_secret_65"
+                h_65 = hashlib.sha256(tok_65.encode("utf-8")).hexdigest()
+                cap_hub._sync_remote_server(True, 0, bind_mode="loopback", bind_host="127.0.0.1", bearer_hash=h_65)
+                # Revoking the 65th distinct Bearer hits capacity -> MUST NOT evict oldest_h, MUST fail-closed!
+                cap_hub.revoke_all_remote_sessions()
+                self.assertTrue(cap_hub._bearer_revocation_fail_closed)
+                self.assertIn(oldest_h, cap_hub._revoked_bearer_hashes)
+                self.assertEqual(len(cap_hub._revoked_bearer_hashes), settings_mod.MAX_REVOKED_BEARER_HASHES)
+                self.assertTrue(cap_hub._is_bearer_revoked(oldest_h))
+                self.assertTrue(cap_hub._is_bearer_revoked(h_65))
+                tok_66 = "sixty_sixth_brand_new_bearer_666"
+                h_66 = hashlib.sha256(tok_66.encode("utf-8")).hexdigest()
+                self.assertTrue(cap_hub._is_bearer_revoked(h_66))
+                # Persisted JSON keeps oldest_h, stays bounded at 64, and marks revoked_bearer_overflow=True
+                disk_cap = json.loads((c_cap / "remote_sessions.json").read_text(encoding="utf-8"))
+                self.assertTrue(disk_cap.get("revoked_bearer_overflow"))
+                self.assertEqual(len(disk_cap.get("revoked_bearer_hashes", [])), settings_mod.MAX_REVOKED_BEARER_HASHES)
+                self.assertIn(oldest_h, disk_cap["revoked_bearer_hashes"])
+            finally:
+                cap_hub.close()
+
+        # After restart against the overflowed ledger, BOTH oldest_tok and brand-new tok_66 remain fail-closed (403)
+        sc_o, st_o, err_o = run_cli_bearer_check(c_cap, r_cap, oldest_tok)
+        self.assertEqual(sc_o, 403)
+        self.assertFalse(st_o["bearer_active"])
+        self.assertIn("fail-closed", err_o)
+        sc_66, st_66, err_66 = run_cli_bearer_check(c_cap, r_cap, "sixty_sixth_brand_new_bearer_666")
+        self.assertEqual(sc_66, 403)
+        self.assertFalse(st_66["bearer_active"])
+        self.assertIn("fail-closed", err_66)
+
+        # --- 3. _sessions_dirty_at throttle: normal reads within 60s do NOT write disk; revoke persists immediately ---
+        rport = self.hub._sync_remote_server(True, 0, bind_mode="loopback", bind_host="127.0.0.1")
+        p = self.hub._ensure_pairing_credential(refresh=True)
+        with self.hub.lock:
+            self.hub._pair_rate.clear()
+        sc_pair, hdrs_pair, _ = self._http(
+            rport,
+            "POST",
+            "/api/remote/pair",
+            headers={
+                "Host": f"100.64.0.9:{rport}",
+                "Origin": f"http://100.64.0.9:{rport}",
+                "Content-Type": "application/json",
+                "X-ATH-Requested-With": "web",
+            },
+            body=json.dumps({"code": p["code_display"]}),
+        )
+        self.assertEqual(sc_pair, 200)
+        ck = hdrs_pair["set-cookie"].split(";", 1)[0]
+        pub_id = json.loads(self._http(self.lport, "GET", "/api/remote")[2])["sessions"][0]["id"]
+        self.assertGreater(self.hub._sessions_dirty_at, 0.0)
+
+        save_calls = []
+        orig_save = settings_mod.save_remote_sessions
+
+        def spy_save(*args, **kwargs):
+            save_calls.append(1)
+            return orig_save(*args, **kwargs)
+
+        with mock.patch.object(settings_mod, "save_remote_sessions", side_effect=spy_save):
+            # 5 normal reads within 60s must NOT trigger disk writes
+            for _ in range(5):
+                sc_r, _, _ = self._http(rport, "GET", "/api/state", headers={"Host": f"100.64.0.9:{rport}", "Cookie": ck})
+                self.assertEqual(sc_r, 200)
+            self.assertEqual(len(save_calls), 0, f"Expected 0 disk writes within 60s window, got {len(save_calls)}")
+
+            # Single-device revoke within the same 60s window MUST persist immediately
+            self.assertTrue(self.hub.revoke_remote_session(pub_id))
+            self.assertEqual(len(save_calls), 1, f"Expected immediate disk write on revoke, got {len(save_calls)}")
+
+        # Failed persistence must NOT advance _sessions_dirty_at
+        prev_dirty = self.hub._sessions_dirty_at
+        with mock.patch.object(settings_mod, "save_remote_sessions", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.hub._persist_remote_sessions()
+        self.assertEqual(self.hub._sessions_dirty_at, prev_dirty)
+
 
 if __name__ == "__main__":
     unittest.main()
