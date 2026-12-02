@@ -34,7 +34,7 @@ def fail(code: int, message: str) -> int:
 
 def read_key(path: Path) -> str:
     st = path.stat()
-    if not path.is_file() or (st.st_mode & 0o777) != 0o600: raise ValueError("bad permissions")
+    if not path.is_file() or (os.name != "nt" and (st.st_mode & 0o777) != 0o600): raise ValueError("bad permissions")
     values = [line[len("API_KEY="):].strip() for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("API_KEY=")]
     if len(values) != 1 or not values[0]: raise ValueError("missing key")
     return values[0]

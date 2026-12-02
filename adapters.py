@@ -252,7 +252,8 @@ class Adapter:
         if self.name == "minimax":
             prompt_path = workdir / "minimax-prompt.txt"
             prompt_path.write_text(prompt, encoding="utf-8")
-            prompt_path.chmod(0o600)
+            if not settings_mod._is_windows():
+                prompt_path.chmod(0o600)
             return [*self.command, str(prompt_path), *[str(p) for p in images]]
         return [*self.command, prompt]
 
@@ -358,9 +359,18 @@ class Adapter:
                 env.pop("HUB_MODEL_OVERRIDE", None)
             if stream_file is not None:
                 env["HUB_STREAM_FILE"] = str(stream_file)
-            p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                                 env=env)
+            popen_kw: dict = {
+                "cwd": cwd,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "env": env,
+            }
+            if settings_mod._is_windows():
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kw["start_new_session"] = True
+            p = subprocess.Popen(argv, **popen_kw)
         except OSError as exc:
             return Result("failed", "", f"Spawn failed: {type(exc).__name__}", time.monotonic() - start)
         if pid_callback:
@@ -488,6 +498,25 @@ class Adapter:
 
     @staticmethod
     def _kill_group_and_children(p):
+        if settings_mod._is_windows():
+            try:
+                res = subprocess.run(
+                    ["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=5,
+                )
+                if res.returncode == 0:
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                p.kill()
+            except OSError:
+                pass
+            return
         # Capture descendants before killing the parent; after it exits they may be reparented.
         children = set()
         try:
@@ -500,15 +529,17 @@ class Adapter:
                 children.update(frontier)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (PermissionError, ProcessLookupError):
-            pass
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(p.pid, sigkill)
+            except (PermissionError, ProcessLookupError, OSError):
+                pass
         for pid in children:
-            try: os.kill(pid, signal.SIGKILL)
-            except (PermissionError, ProcessLookupError): pass
+            try: os.kill(pid, sigkill)
+            except (PermissionError, ProcessLookupError, OSError): pass
         try: p.kill()
-        except (PermissionError, ProcessLookupError): pass
+        except (PermissionError, ProcessLookupError, OSError): pass
 
 
 class MiniMaxAdapter(Adapter):
@@ -517,11 +548,10 @@ class MiniMaxAdapter(Adapter):
         super().__init__("minimax", settings_mod.worker_command("minimax", str(self.key_file)))
 
     def check(self) -> tuple[str, str]:
-        try:
-            st = self.key_file.stat()
-            if not self.key_file.is_file() or (st.st_mode & 0o777) != 0o600:
+        ok, reason = settings_mod.check_local_secret_file(self.key_file)
+        if not ok:
+            if reason == "bad_mode":
                 return "needs_login", "Check minimax.env permissions (600 required)"
-        except OSError:
             return "needs_login", "Check minimax.env"
         return "available", "MiniMax API entry configured; model access requires manual ping"
 
@@ -541,14 +571,16 @@ class OpenAICompatAdapter(Adapter):
     def argv(self, prompt, workdir, images=None, project_dir=None, model: str = ""):
         prompt_path = workdir / f"{self.name}-prompt.txt"
         prompt_path.write_text(prompt, encoding="utf-8")
-        prompt_path.chmod(0o600)
+        if not settings_mod._is_windows():
+            prompt_path.chmod(0o600)
         return [*self.command, str(prompt_path), *[str(p) for p in images or []]]
 
     def check(self) -> tuple[str, str]:
         if re.match(r"^http://(localhost|127\.0\.0\.1|\[::1\])", self.base_url): return "available", f"本机 API {self.model}；用手动 ping 测试连接"
-        try:
-            if (self.key_file.stat().st_mode & 0o777) != 0o600: return "needs_login", "API Key 文件权限必须是 600"
-        except OSError:
+        ok, reason = settings_mod.check_local_secret_file(self.key_file)
+        if not ok:
+            if reason == "bad_mode":
+                return "needs_login", "API Key 文件权限必须是 600"
             return "needs_login", "还没有填 API Key"
         return "available", f"API 已配置（{self.model}）；用手动 ping 测试连接"
 

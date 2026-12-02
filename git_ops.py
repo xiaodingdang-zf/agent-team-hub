@@ -406,7 +406,8 @@ def _read_manifest_strict(mf: Path) -> list[str]:
 def _write_manifest_file(mf: Path, rel_paths: list[str]) -> None:
     merged = sorted(set(_read_manifest_strict(mf)) | set(rel_paths))
     mf.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
-    os.chmod(mf, 0o600)
+    if os.name != "nt":
+        os.chmod(mf, 0o600)
     if not set(rel_paths) <= set(_read_manifest_strict(mf)):
         raise ValueError(f"受保护文件清单写入校验失败：{mf.name}")
 
@@ -564,7 +565,8 @@ def hydrate_worktree(proj: Path, wt_dir: Path, inherit_files: list[str] | None =
         if resolved_parent != wt_dir and not resolved_parent.is_relative_to(wt_dir):
             raise ValueError(f"目标父目录越界：{rel_str}")
         shutil.copyfile(resolved_src, dst, follow_symlinks=False)
-        os.chmod(dst, 0o600)
+        if os.name != "nt":
+            os.chmod(dst, 0o600)
         hydrated.append(rel_str)
         excluded.append(rel_str)
         copied_files.append(rel_str)
@@ -1038,13 +1040,35 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     start = time.monotonic()
     p = None
+    is_win = os.name == "nt"
     try:
-        p = subprocess.Popen(
-            ["/bin/sh", "-c", cmd],
-            cwd=str(cwd), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", start_new_session=True, env=env,
-        )
+        if is_win:
+            shell_argv = [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/c", cmd]
+            popen_kw = {
+                "cwd": str(cwd),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                "env": env,
+            }
+        else:
+            shell_argv = ["/bin/sh", "-c", cmd]
+            popen_kw = {
+                "cwd": str(cwd),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "start_new_session": True,
+                "env": env,
+            }
+        p = subprocess.Popen(shell_argv, **popen_kw)
         out, _ = p.communicate(timeout=timeout)
         duration = round(time.monotonic() - start, 2)
         tail = out[-MAX_VERIFY_CHARS:] if len(out) > MAX_VERIFY_CHARS else out
@@ -1059,9 +1083,34 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
         }
     except subprocess.TimeoutExpired:
         if p is not None:
+            if is_win:
+                try:
+                    res = subprocess.run(
+                        ["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=5,
+                    )
+                    if res.returncode != 0:
+                        p.kill()
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    os.killpg(p.pid, 9)
+                except OSError:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
             try:
-                os.killpg(p.pid, 9)
-            except OSError:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 pass
         return {
             "ran": True,

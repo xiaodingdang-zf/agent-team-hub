@@ -44,7 +44,7 @@ def fail(code: int, message: str) -> int:
 
 def read_config(path: Path) -> dict:
     st = path.stat()
-    if not path.is_file() or (st.st_mode & 0o777) != 0o600:
+    if not path.is_file() or (os.name != "nt" and (st.st_mode & 0o777) != 0o600):
         raise ValueError("Bad key file permissions")
     cfg: dict = {}
     for line in path.read_text(encoding="utf-8").splitlines():

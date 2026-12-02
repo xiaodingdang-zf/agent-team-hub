@@ -323,6 +323,20 @@ def inject_design_inspector(html_text: str) -> str:
 
 
 # ---------------------------------------------------------------- LAN / Tailscale IP Discovery & Pure-Stdlib QR SVG
+def _parse_ipconfig_ipv4(text: str) -> list[str]:
+    """Parse IPv4 addresses from English or localized (e.g. Chinese) Windows `ipconfig` output."""
+    found: list[str] = []
+    for line in str(text or "").splitlines():
+        if ":" not in line:
+            continue
+        label, _, val = line.partition(":")
+        low = label.lower()
+        if "ipv4" in low or "ip address" in low or "ip 地址" in label:
+            for m in re.findall(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", val):
+                found.append(m)
+    return found
+
+
 def detect_network_ips() -> dict:
     """Discover local Tailscale (100.64.0.0/10) and private LAN IPv4 addresses without external network traffic."""
     tailscale: list[str] = []
@@ -346,15 +360,36 @@ def detect_network_ips() -> dict:
         elif addr.is_private:
             lan.append(ip_str)
 
-    for cmd in (["ifconfig"], ["ip", "-4", "-o", "addr", "show"]):
+    if os.name == "nt":
         try:
-            out = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2).stdout
-            for m in re.findall(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\b", out):
-                _record(m)
-            if seen:
-                break
+            out = subprocess.run(
+                ["ipconfig"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+            ).stdout
+            for ip_str in _parse_ipconfig_ipv4(out):
+                _record(ip_str)
         except (OSError, subprocess.SubprocessError):
-            continue
+            pass
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                _record(info[4][0])
+        except OSError:
+            pass
+    else:
+        for cmd in (["ifconfig"], ["ip", "-4", "-o", "addr", "show"]):
+            try:
+                out = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2).stdout
+                for m in re.findall(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\b", out):
+                    _record(m)
+                if seen:
+                    break
+            except (OSError, subprocess.SubprocessError):
+                continue
 
     if not lan:
         try:

@@ -75,6 +75,25 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def check_local_secret_file(path: Path) -> tuple[bool, str]:
+    """Validate a local API key / webhook file.
+    On POSIX, strictly enforces regular file + mode 0o600.
+    On Windows, verifies regular file without pretending POSIX 0600 bits are Windows ACLs
+    (remote companion credentials remain strictly fail-closed on Windows via _has_private_file_mode).
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return False, "missing"
+    if not path.is_file():
+        return False, "not_file"
+    if _is_windows():
+        return True, "windows_unverified_acl"
+    if (st.st_mode & 0o777) != 0o600:
+        return False, "bad_mode"
+    return True, "ok"
+
+
 def _has_private_file_mode(st_mode: int, os_name: str | None = None) -> bool:
     if (os_name == "nt") if os_name is not None else _is_windows():
         return False
@@ -423,10 +442,10 @@ def save_webhook(url: str):
 
 def load_webhook() -> str:
     path = webhook_file()
+    ok, _ = check_local_secret_file(path)
+    if not ok:
+        return ""
     try:
-        st = path.stat()
-        if not path.is_file() or (st.st_mode & 0o777) != 0o600:
-            return ""
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.startswith("WEBHOOK_URL="):
                 return line[len("WEBHOOK_URL="):].strip()
