@@ -741,6 +741,155 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
                     lsrv.server_close()
                     wh.close()
 
+    def test_kernel_ownership_empty_corrupt_lock_and_launcher_crash_after_popen(self):
+        import signal
+        import subprocess as sp
+        import time
+
+        # --- 1. Empty (0-byte) & corrupt lock/metadata files with concurrent 2-launcher race ---
+        for label, lock_bytes in (("empty", b""), ("corrupt", b"{truncated json")):
+            c_dir = self.base / f"recover_{label}_dir"
+            c_cfg = self.base / f"recover_{label}_cfg"
+            c_dir.mkdir()
+            (c_dir / desktop_launcher.DesktopLauncher.LOCK_FILENAME).write_bytes(lock_bytes)
+            (c_dir / desktop_launcher.DesktopLauncher.SERVER_LOCK_FILENAME).write_bytes(lock_bytes)
+            barrier = threading.Barrier(2)
+            out: list[tuple[desktop_launcher.DesktopLauncher, str | None, Exception | None]] = []
+            olock = threading.Lock()
+
+            def run_contender():
+                dl = desktop_launcher.DesktopLauncher(
+                    preferred_port=0,
+                    data_dir=c_dir,
+                    config_dir=c_cfg,
+                    open_browser=False,
+                    fake_agents=True,
+                    reuse_existing=True,
+                    startup_timeout=12.0,
+                    on_before_reclaim=lambda: barrier.wait(timeout=5.0),
+                )
+                try:
+                    u = dl.start()
+                    with olock:
+                        out.append((dl, u, None))
+                except Exception as exc:
+                    with olock:
+                        out.append((dl, None, exc))
+
+            t1 = threading.Thread(target=run_contender)
+            t2 = threading.Thread(target=run_contender)
+            t1.start(); t2.start()
+            t1.join(timeout=20); t2.join(timeout=20)
+            try:
+                self.assertEqual(len(out), 2)
+                for _, _, err in out:
+                    self.assertIsNone(err, f"{label} lock concurrent recovery failed: {err}")
+                owners = [dl for dl, _, _ in out if dl._owns_lock]
+                reusers = [dl for dl, _, _ in out if dl.reused_existing]
+                self.assertEqual(len(owners), 1, f"{label}: exactly 1 launcher must spawn Hub")
+                self.assertEqual(len(reusers), 1, f"{label}: 2nd launcher must reuse verified Hub")
+                self.assertEqual(out[0][1], out[1][1])
+                self.assertIsNone(reusers[0]._proc)
+            finally:
+                for dl, _, _ in out:
+                    dl.stop()
+
+        # --- 2. Crash injection: Launcher 1 exits via os._exit(99) IMMEDIATELY after Popen (before writing server_pid)! ---
+        crash_dir = self.base / "crash_after_popen_dir"
+        crash_cfg = self.base / "crash_after_popen_cfg"
+        crash_dir.mkdir()
+        crash_cfg.mkdir()
+        repo_root = str(Path(__file__).resolve().parents[1])
+        crash_script = (
+            "import os, sys; from pathlib import Path; "
+            f"sys.path.insert(0, {repo_root!r}); "
+            "import desktop_launcher; "
+            f"dl = desktop_launcher.DesktopLauncher(preferred_port=0, data_dir=Path({str(crash_dir)!r}), "
+            f"config_dir=Path({str(crash_cfg)!r}), open_browser=False, fake_agents=True, "
+            "on_after_popen=lambda: os._exit(99)); "
+            "dl.start()"
+        )
+        crashed_launcher = sp.run(
+            [sys.executable, "-c", crash_script],
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            text=True,
+            timeout=15,
+            env={**os.environ, "AGENT_HUB_CONFIG": str(crash_cfg), "HUB_TEST_MODE": "1"},
+        )
+        self.assertEqual(crashed_launcher.returncode, 99, f"Expected injected crash exit 99, got {crashed_launcher.returncode}: {crashed_launcher.stderr}")
+
+        surviving_pid = 0
+        try:
+            # Launcher 2 MUST NOT treat the surviving Hub as stale or start a 2nd scheduler!
+            # With reuse_existing=True, it waits for the surviving Hub to finish binding & reuses it safely.
+            l2 = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=crash_dir,
+                config_dir=crash_cfg,
+                open_browser=False,
+                fake_agents=True,
+                reuse_existing=True,
+                startup_timeout=12.0,
+            )
+            url_reused = l2.start()
+            self.assertTrue(l2.reused_existing)
+            self.assertFalse(l2._owns_lock)
+            self.assertIsNone(l2._proc)
+            surviving_pid = l2.child_pid
+            self.assertGreater(surviving_pid, 0)
+            self.assertTrue(desktop_launcher._verify_hub_instance(url_reused, crash_dir, expected_instance_id=l2.instance_id, expected_server_pid=surviving_pid))
+
+            # Launcher 3 with reuse_existing=False MUST reject without spawning a 2nd scheduler
+            l3 = desktop_launcher.DesktopLauncher(
+                preferred_port=0,
+                data_dir=crash_dir,
+                config_dir=crash_cfg,
+                open_browser=False,
+                fake_agents=True,
+                reuse_existing=False,
+                startup_timeout=5.0,
+            )
+            with self.assertRaises(desktop_launcher.DesktopInstanceConflictError):
+                l3.start()
+            self.assertIsNone(l3._proc)
+        finally:
+            # Clean up the surviving isolated Hub child process so zero orphans remain
+            if not surviving_pid:
+                try:
+                    info = json.loads((crash_dir / desktop_launcher.DesktopLauncher.LOCK_FILENAME).read_text(encoding="utf-8"))
+                    surviving_pid = int(info.get("server_pid") or 0)
+                except (OSError, ValueError):
+                    surviving_pid = 0
+            if surviving_pid > 0:
+                try:
+                    os.kill(surviving_pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and desktop_launcher._pid_alive(surviving_pid):
+                    time.sleep(0.05)
+                if desktop_launcher._pid_alive(surviving_pid):
+                    hub_mod._terminate_pid_tree(surviving_pid)
+
+        # After the surviving Hub exits, kernel automatically releases .hub-server.lock -> fresh Launcher 4 succeeds!
+        l4 = desktop_launcher.DesktopLauncher(
+            preferred_port=0,
+            data_dir=crash_dir,
+            config_dir=crash_cfg,
+            open_browser=False,
+            fake_agents=True,
+            startup_timeout=12.0,
+        )
+        try:
+            url4 = l4.start()
+            self.assertTrue(l4._owns_lock)
+            self.assertFalse(l4.reused_existing)
+            self.assertTrue(url4.startswith("http://127.0.0.1:"))
+        finally:
+            l4.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

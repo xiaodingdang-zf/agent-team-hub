@@ -73,6 +73,57 @@ def _is_inside_resource_root(target: Path, res_root: Path) -> bool:
     return t == r or t.is_relative_to(r)
 
 
+def _acquire_os_file_lock(path: Path) -> int | None:
+    """Acquire a non-blocking exclusive OS file lock on `path` (never unlinked).
+    Returns the open file descriptor on success, or None if another live holder owns the lock.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    if not _is_windows():
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    try:
+        if _is_windows():
+            import msvcrt  # type: ignore[import-not-found]
+            st = os.fstat(fd)
+            if st.st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _write_private_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    if not _is_windows():
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    if not _is_windows():
+        os.chmod(path, 0o600)
+
+
 def _terminate_pid_tree(pid: int) -> bool:
     """Best-effort cross-platform termination of a managed subprocess tree.
     Returns True only when termination succeeded or the process was already gone;
@@ -6043,6 +6094,9 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--ready-file", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--instance-lock-fd", type=int, default=-1, help=argparse.SUPPRESS)
+    parser.add_argument("--instance-lock-file", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--instance-info-file", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--remote", action="store_true", help="Enable isolated remote companion listener (Tailscale by default)")
     parser.add_argument("--remote-port", type=int, default=8788, help="Port for isolated remote companion listener (default: 8788)")
     parser.add_argument("--remote-bind", choices=("tailscale", "lan", "loopback"), default="tailscale", help="Interface mode for --remote (default: tailscale, fail-closed)")
@@ -6084,7 +6138,12 @@ def main(argv: list[str] | None = None):
         fake = str(resource_root() / "tests" / "fake_agent.py")
         adapters = {name: Adapter(name, [sys.executable, fake], timeout=3) for name in ("fake_a", "fake_b")}
     hub = None
+    held_lock_fd: int | None = args.instance_lock_fd if args.instance_lock_fd >= 0 else None
     try:
+        if held_lock_fd is None and args.instance_lock_file is not None:
+            held_lock_fd = _acquire_os_file_lock(Path(args.instance_lock_file))
+            if held_lock_fd is None:
+                parser.error(f"Another Agent Team Hub server already holds lock {args.instance_lock_file}")
         hub = Hub(runtime_root, adapters=adapters)
         Handler.hub = hub
         if args.remote:
@@ -6127,30 +6186,37 @@ def main(argv: list[str] | None = None):
                 flush=True,
             )
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        instance_payload = {
+            "service": "agent-team-hub",
+            "pid": os.getpid(),
+            "server_pid": os.getpid(),
+            "host": "127.0.0.1",
+            "port": server.server_port,
+            "url": f"http://127.0.0.1:{server.server_port}/",
+            "root": str(runtime_root),
+            "data_dir": str(runtime_root),
+            "instance_id": hub._instance_id,
+            "updated_at": time.time(),
+        }
+        if args.instance_info_file is not None:
+            _write_private_json_atomic(Path(args.instance_info_file), instance_payload)
         if args.ready_file is not None:
-            rf = Path(args.ready_file)
-            rf.parent.mkdir(parents=True, exist_ok=True)
-            tmp_rf = rf.with_suffix(rf.suffix + ".tmp")
-            tmp_rf.write_text(
-                json.dumps(
-                    {
-                        "pid": os.getpid(),
-                        "host": "127.0.0.1",
-                        "port": server.server_port,
-                        "url": f"http://127.0.0.1:{server.server_port}/",
-                        "root": str(runtime_root),
-                        "instance_id": hub._instance_id,
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            os.replace(tmp_rf, rf)
+            _write_private_json_atomic(Path(args.ready_file), instance_payload)
     except SystemExit:
+        if held_lock_fd is not None:
+            try:
+                os.close(held_lock_fd)
+            except OSError:
+                pass
         raise
     except Exception:
         if hub is not None:
             hub.close()
+        if held_lock_fd is not None:
+            try:
+                os.close(held_lock_fd)
+            except OSError:
+                pass
         logging.exception("Service startup failed")
         raise
     def stop_server(signum, frame):
@@ -6165,6 +6231,11 @@ def main(argv: list[str] | None = None):
     try: server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close(); hub.close()
+        if held_lock_fd is not None:
+            try:
+                os.close(held_lock_fd)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__": main()

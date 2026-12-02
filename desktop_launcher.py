@@ -171,7 +171,7 @@ def wait_for_http_ready(url: str, proc: subprocess.Popen | None = None, timeout:
 
 class DesktopLauncher:
     LOCK_FILENAME = ".desktop-instance.lock"
-    RECLAIM_FILENAME = ".desktop-instance.reclaim.lock"
+    SERVER_LOCK_FILENAME = ".hub-server.lock"
 
     def __init__(
         self,
@@ -186,6 +186,7 @@ class DesktopLauncher:
         graceful_timeout: float = 5.0,
         reuse_existing: bool = True,
         on_before_reclaim: Callable[[], None] | None = None,
+        on_after_popen: Callable[[], None] | None = None,
     ):
         self.preferred_port = int(preferred_port)
         self.data_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else settings_mod.default_data_dir().resolve()
@@ -197,10 +198,11 @@ class DesktopLauncher:
         self.graceful_timeout = float(graceful_timeout)
         self.reuse_existing = bool(reuse_existing)
         self._on_before_reclaim = on_before_reclaim
+        self._on_after_popen = on_after_popen
         self._proc: subprocess.Popen | None = None
         self._ready_dir: tempfile.TemporaryDirectory[str] | None = None
         self._lock_path: Path = self.data_dir / self.LOCK_FILENAME
-        self._reclaim_path: Path = self.data_dir / self.RECLAIM_FILENAME
+        self._server_lock_path: Path = self.data_dir / self.SERVER_LOCK_FILENAME
         self._lock_token: str = secrets.token_hex(16)
         self._owns_lock: bool = False
         self.reused_existing: bool = False
@@ -223,160 +225,98 @@ class DesktopLauncher:
             "created_at": time.time(),
         }
 
-    def _create_lock_exclusive(self) -> bool:
-        try:
-            fd = os.open(self._lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            return False
-        try:
-            os.write(fd, json.dumps(self._initial_lock_payload(), ensure_ascii=False).encode("utf-8"))
-        finally:
-            os.close(fd)
-        if not hub_mod._is_windows():
-            os.chmod(self._lock_path, 0o600)
-        self._owns_lock = True
-        return True
-
     def _write_lock_atomic(self, payload: dict) -> None:
-        tmp = self._lock_path.with_suffix(f".{self._lock_token[:8]}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False))
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-        if not hub_mod._is_windows():
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, self._lock_path)
-        if not hub_mod._is_windows():
-            os.chmod(self._lock_path, 0o600)
+        hub_mod._write_private_json_atomic(self._lock_path, payload)
 
-    def _read_lock_with_stat(self) -> tuple[dict | None, int]:
+    def _read_lock(self) -> dict | None:
         try:
-            st = self._lock_path.stat()
             raw = json.loads(self._lock_path.read_text(encoding="utf-8"))
-            return (raw if isinstance(raw, dict) else None), int(getattr(st, "st_ino", 0))
+            return raw if isinstance(raw, dict) else None
         except (OSError, ValueError):
-            try:
-                st = self._lock_path.stat()
-                return None, int(getattr(st, "st_ino", 0))
-            except OSError:
-                return None, 0
+            return None
 
-    def _reclaim_stale_lock(self, observed_token: str, observed_ino: int) -> bool:
-        """Atomically reclaim a verified stale lock without ever unlinking another launcher's newly created lock."""
-        if self._on_before_reclaim is not None:
-            self._on_before_reclaim()
-        try:
-            rfd = os.open(self._reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            # Clean abandoned reclaim lock only if its owner PID is dead and older than 10s
-            try:
-                rst = self._reclaim_path.stat()
-                rinfo = json.loads(self._reclaim_path.read_text(encoding="utf-8"))
-                rpid = int(rinfo.get("pid") or 0) if isinstance(rinfo, dict) else 0
-                if (time.time() - rst.st_mtime) > 10.0 and not _pid_alive(rpid):
-                    self._reclaim_path.unlink(missing_ok=True)
-            except (OSError, ValueError):
-                pass
-            time.sleep(0.04)
+    def _try_verify_existing(self, info: dict | None) -> bool:
+        if not info:
             return False
-        try:
-            os.write(rfd, json.dumps({"pid": os.getpid(), "token": self._lock_token}).encode("utf-8"))
-        finally:
-            os.close(rfd)
-        try:
-            cur_info, cur_ino = self._read_lock_with_stat()
-            if cur_ino == 0:
-                return self._create_lock_exclusive()
-            cur_token = str((cur_info or {}).get("lock_token") or "")
-            l_pid = int((cur_info or {}).get("launcher_pid") or 0)
-            s_pid = int((cur_info or {}).get("server_pid") or 0)
-            # Abort reclaim if lock was already replaced by another launcher OR any owner PID is live!
-            if (observed_ino and cur_ino != observed_ino) or (cur_token != observed_token) or _pid_alive(l_pid) or _pid_alive(s_pid):
-                return False
-            self._lock_path.unlink(missing_ok=True)
-            return self._create_lock_exclusive()
-        finally:
-            try:
-                self._reclaim_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        s_pid = int(info.get("server_pid") or 0)
+        l_pid = int(info.get("launcher_pid") or 0)
+        port = int(info.get("port") or 0)
+        host = str(info.get("host") or "")
+        inst_id = str(info.get("instance_id") or "")
+        url = str(info.get("url") or (f"http://127.0.0.1:{port}/" if port else ""))
+        if not (host == "127.0.0.1" and 1 <= port <= 65535 and inst_id and (_pid_alive(s_pid) or _pid_alive(l_pid))):
+            return False
+        if not _verify_hub_instance(url, self.data_dir, expected_instance_id=inst_id, expected_server_pid=s_pid):
+            return False
+        if self.reuse_existing:
+            self._owns_lock = False
+            self.reused_existing = True
+            self.actual_port = port
+            self.url = url
+            self.child_pid = s_pid
+            self.instance_id = inst_id
+            return True
+        raise DesktopInstanceConflictError(
+            f"Another Agent Team Hub instance is already running for {self.data_dir} at {url}"
+        )
 
-    def _acquire_instance_lock(self) -> dict | None:
-        """Atomically acquire single-instance lock for self.data_dir.
-        Returns None when lock is acquired (caller should spawn Hub), or returns verified
-        existing instance info when reuse_existing=True and a live instance is verified by identity + data_dir.
+    def _acquire_kernel_ownership(self) -> tuple[int | None, bool]:
+        """Acquire kernel-enforced exclusive OS file lock on .hub-server.lock (never unlinked).
+        Returns (lock_fd, False) when this launcher exclusively owns startup & must spawn Hub,
+        or (None, True) when an existing live Hub instance was verified and safely reused.
+        Raises DesktopInstanceConflictError if a live holder cannot be verified or reuse_existing=False.
         """
         existed = self.data_dir.exists()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         if not existed and getattr(sys, "frozen", False) and not hub_mod._is_windows():
             os.chmod(self.data_dir, 0o700)
-        for _ in range(12):
-            if self._create_lock_exclusive():
-                return None
-            # Lock exists: wait briefly if a concurrent launcher is still starting up
-            wait_deadline = time.monotonic() + min(self.startup_timeout, 5.0)
-            info, ino = self._read_lock_with_stat()
-            while time.monotonic() < wait_deadline:
-                info, ino = self._read_lock_with_stat()
-                if ino == 0:
-                    break
-                if info is None:
-                    break
-                l_pid = int(info.get("launcher_pid") or 0)
-                s_pid = int(info.get("server_pid") or 0)
-                port = int(info.get("port") or 0)
-                host = str(info.get("host") or "")
-                inst_id = str(info.get("instance_id") or "")
-                url = str(info.get("url") or (f"http://127.0.0.1:{port}/" if port else ""))
-                if (
-                    host == "127.0.0.1"
-                    and 1 <= port <= 65535
-                    and inst_id
-                    and (_pid_alive(s_pid) or _pid_alive(l_pid))
-                    and _verify_hub_instance(url, self.data_dir, expected_instance_id=inst_id, expected_server_pid=s_pid)
-                ):
-                    if self.reuse_existing:
-                        self._owns_lock = False
-                        self.reused_existing = True
-                        self.actual_port = port
-                        self.url = url
-                        self.child_pid = s_pid
-                        self.instance_id = inst_id
-                        return info
-                    raise DesktopInstanceConflictError(
-                        f"Another Agent Team Hub instance is already running for {self.data_dir} at {url}"
-                    )
-                if not _pid_alive(l_pid) and not _pid_alive(s_pid):
-                    break
-                time.sleep(0.06)
 
-            info, ino = self._read_lock_with_stat()
-            if ino == 0:
-                continue
-            l_pid = int((info or {}).get("launcher_pid") or 0)
-            s_pid = int((info or {}).get("server_pid") or 0)
-            if _pid_alive(l_pid) or _pid_alive(s_pid):
+        if self._on_before_reclaim is not None:
+            self._on_before_reclaim()
+
+        wait_deadline = time.monotonic() + min(self.startup_timeout, 8.0)
+        while True:
+            fd = hub_mod._acquire_os_file_lock(self._server_lock_path)
+            if fd is not None:
+                # We exclusively hold the kernel lock on .hub-server.lock.
+                # Still inspect any existing metadata file so a live unverified PID / spoofed service is never ignored.
+                info = self._read_lock()
+                if info is not None:
+                    try:
+                        if self._try_verify_existing(info):
+                            os.close(fd)
+                            return None, True
+                    except DesktopInstanceConflictError:
+                        os.close(fd)
+                        raise
+                    l_pid = int(info.get("launcher_pid") or 0)
+                    s_pid = int(info.get("server_pid") or 0)
+                    if (l_pid and l_pid != os.getpid() and _pid_alive(l_pid)) or (s_pid and _pid_alive(s_pid)):
+                        os.close(fd)
+                        raise DesktopInstanceConflictError(
+                            f"Metadata references live PID (launcher_pid={l_pid}, server_pid={s_pid}) for {self.data_dir}, "
+                            "and service identity could not be verified; refusing to reuse or start a second scheduler"
+                        )
+                self._owns_lock = True
+                return fd, False
+
+            # Kernel lock is currently held by another live launcher OR surviving Hub child process!
+            # NEVER unlink the lock file; wait for the live Hub to publish & verify its metadata.
+            info = self._read_lock()
+            if self._try_verify_existing(info):
+                return None, True
+            if time.monotonic() >= wait_deadline:
                 raise DesktopInstanceConflictError(
-                    f"Lock held by live PID (launcher_pid={l_pid}, server_pid={s_pid}) for {self.data_dir}, "
-                    "and service identity could not be verified; refusing to reuse or start a second scheduler"
+                    f"Another live Agent Team Hub launcher or server holds kernel lock {self._server_lock_path} "
+                    f"for {self.data_dir}, and service identity could not be verified; refusing to start a second scheduler"
                 )
-            # Stale lock (both PIDs dead or corrupt lock with no live owner) -> atomic verified reclaim
-            obs_token = str((info or {}).get("lock_token") or "")
-            if self._reclaim_stale_lock(obs_token, ino):
-                return None
-        raise DesktopInstanceConflictError(f"Could not acquire single-instance lock for {self.data_dir}")
+            time.sleep(0.05)
 
     def _release_instance_lock(self) -> None:
         if not self._owns_lock:
             return
         self._owns_lock = False
-        cur_info, _ = self._read_lock_with_stat()
+        cur_info = self._read_lock()
         if not cur_info:
             return
         if str(cur_info.get("lock_token") or "") != self._lock_token:
@@ -388,7 +328,7 @@ class DesktopLauncher:
         except OSError:
             pass
 
-    def _build_child_argv(self, requested_port: int, ready_file: Path) -> list[str]:
+    def _build_child_argv(self, requested_port: int, ready_file: Path, lock_fd: int | None = None) -> list[str]:
         if getattr(sys, "frozen", False):
             base = [sys.executable, "--run-server"]
         else:
@@ -398,7 +338,12 @@ class DesktopLauncher:
             "--port", str(requested_port),
             "--root", str(self.data_dir),
             "--ready-file", str(ready_file),
+            "--instance-info-file", str(self._lock_path),
         ]
+        if lock_fd is not None and not hub_mod._is_windows():
+            argv += ["--instance-lock-fd", str(lock_fd)]
+        else:
+            argv += ["--instance-lock-file", str(self._server_lock_path)]
         if self.fake_agents:
             argv.append("--fake-agents")
         return argv
@@ -406,8 +351,8 @@ class DesktopLauncher:
     def start(self) -> str:
         if self._proc is not None and self._proc.poll() is None:
             return self.url
-        existing = self._acquire_instance_lock()
-        if existing is not None:
+        lock_fd, reused = self._acquire_kernel_ownership()
+        if reused:
             if self.open_browser:
                 self.browser_opener(self.url)
             return self.url
@@ -420,19 +365,34 @@ class DesktopLauncher:
             env["AGENT_HUB_CONFIG"] = str(self.config_dir)
         if self.fake_agents:
             env["HUB_TEST_MODE"] = "1"
-        argv = self._build_child_argv(requested_port, ready_file)
-        popen_kwargs: dict = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "env": env,
-        }
-        if hub_mod._is_windows():
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
+            self._write_lock_atomic(self._initial_lock_payload())
+            popen_kwargs: dict = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "env": env,
+            }
+            if hub_mod._is_windows():
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                    lock_fd = None
+                argv = self._build_child_argv(requested_port, ready_file, lock_fd=None)
+            else:
+                assert lock_fd is not None
+                os.set_inheritable(lock_fd, True)
+                popen_kwargs["pass_fds"] = (lock_fd,)
+                argv = self._build_child_argv(requested_port, ready_file, lock_fd=lock_fd)
             self._proc = subprocess.Popen(argv, **popen_kwargs)
             self.child_pid = self._proc.pid
+            # Parent immediately closes its copy of lock_fd; child Hub now continuously holds the kernel lock!
+            if lock_fd is not None:
+                os.close(lock_fd)
+                lock_fd = None
+            if self._on_after_popen is not None:
+                self._on_after_popen()
             info = wait_for_ready_file(ready_file, self._proc, timeout=self.startup_timeout)
             self.actual_port = int(info["port"])
             self.instance_id = str(info.get("instance_id") or "")
@@ -452,6 +412,11 @@ class DesktopLauncher:
                 }
             )
         except Exception:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
             self.stop()
             raise
         if self.open_browser:
