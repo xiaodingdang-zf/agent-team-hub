@@ -1260,6 +1260,98 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(desktop_launcher._pid_alive(gc_pid_to), f"Grandchild {gc_pid_to} survived timeout cleanup")
 
+    def test_live_server_pid_graceful_wait_then_reuse_and_unverified_timeout(self):
+        import subprocess as sp
+        import time
+
+        # 1. Server lock temporarily acquirable while metadata server_pid is alive, then becomes verifiable -> reuse
+        d1 = self.base / "graceful_reuse_dir"
+        d1.mkdir()
+        lock_p1 = d1 / desktop_launcher.DesktopLauncher.LOCK_FILENAME
+        sleeper = sp.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        try:
+            lock_p1.write_text(
+                json.dumps({
+                    "lock_token": "tok_crash",
+                    "launcher_pid": 999999,
+                    "server_pid": sleeper.pid,
+                    "instance_id": "",
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "url": "",
+                    "data_dir": str(d1.resolve()),
+                }),
+                encoding="utf-8",
+            )
+
+            def publish_later():
+                time.sleep(0.35)
+                lock_p1.write_text(
+                    json.dumps({
+                        "lock_token": "tok_live",
+                        "launcher_pid": 999999,
+                        "server_pid": sleeper.pid,
+                        "instance_id": "inst_live",
+                        "host": "127.0.0.1",
+                        "port": 55555,
+                        "url": "http://127.0.0.1:55555/",
+                        "data_dir": str(d1.resolve()),
+                    }),
+                    encoding="utf-8",
+                )
+
+            pub_th = threading.Thread(target=publish_later)
+            pub_th.start()
+            try:
+                with (
+                    mock.patch.object(
+                        desktop_launcher,
+                        "_verify_hub_instance",
+                        side_effect=lambda url, data_dir, expected_instance_id="", expected_server_pid=0: expected_instance_id == "inst_live",
+                    ),
+                    mock.patch.object(
+                        desktop_launcher.subprocess,
+                        "Popen",
+                        side_effect=AssertionError("Launcher must reuse live server_pid instead of spawning a second Hub"),
+                    ),
+                ):
+                    dl = desktop_launcher.DesktopLauncher(data_dir=d1, open_browser=False, reuse_existing=True, startup_timeout=3.0)
+                    url = dl.start()
+                self.assertEqual(url, "http://127.0.0.1:55555/")
+                self.assertTrue(dl.reused_existing)
+                self.assertIsNone(dl._proc)
+            finally:
+                pub_th.join(timeout=3.0)
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+
+        # 2. Live server_pid that never publishes verifiable identity still raises DesktopInstanceConflictError on timeout
+        d2 = self.base / "unverified_timeout_dir"
+        d2.mkdir()
+        lock_p2 = d2 / desktop_launcher.DesktopLauncher.LOCK_FILENAME
+        sleeper2 = sp.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        try:
+            lock_p2.write_text(
+                json.dumps({
+                    "lock_token": "tok_unverified",
+                    "launcher_pid": 999999,
+                    "server_pid": sleeper2.pid,
+                    "instance_id": "",
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "url": "",
+                    "data_dir": str(d2.resolve()),
+                }),
+                encoding="utf-8",
+            )
+            dl2 = desktop_launcher.DesktopLauncher(data_dir=d2, open_browser=False, reuse_existing=True, startup_timeout=0.4)
+            with self.assertRaises(desktop_launcher.DesktopInstanceConflictError):
+                dl2.start()
+        finally:
+            sleeper2.terminate()
+            sleeper2.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

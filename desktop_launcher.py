@@ -337,10 +337,13 @@ class DesktopLauncher:
                     s_pid = _safe_int(info.get("server_pid"), 0)
                     if (l_pid and l_pid != os.getpid() and _pid_alive(l_pid)) or (s_pid and _pid_alive(s_pid)):
                         os.close(fd)
-                        raise DesktopInstanceConflictError(
-                            f"Metadata references live PID (launcher_pid={l_pid}, server_pid={s_pid}) for {self.data_dir}, "
-                            "and service identity could not be verified; refusing to reuse or start a second scheduler"
-                        )
+                        if time.monotonic() >= wait_deadline:
+                            raise DesktopInstanceConflictError(
+                                f"Metadata references live PID (launcher_pid={l_pid}, server_pid={s_pid}) for {self.data_dir}, "
+                                "and service identity could not be verified; refusing to reuse or start a second scheduler"
+                            )
+                        time.sleep(0.1)
+                        continue
                 self._owns_lock = True
                 return fd, False
 
@@ -452,6 +455,9 @@ class DesktopLauncher:
                 if lock_fd is not None:
                     os.close(lock_fd)
                     lock_fd = None
+                init_payload = self._initial_lock_payload()
+                init_payload["server_pid"] = self._proc.pid
+                self._write_lock_atomic(init_payload)
                 if self._on_after_popen is not None:
                     self._on_after_popen()
                 info = wait_for_ready_file(ready_file, self._proc, timeout=self.startup_timeout)
