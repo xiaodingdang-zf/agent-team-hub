@@ -324,26 +324,32 @@ class DesktopLauncher:
             if fd is not None:
                 # We exclusively hold the kernel lock on .hub-server.lock.
                 # Still inspect any existing metadata file so a live unverified PID / spoofed service is never ignored.
-                info = self._read_lock()
-                if info is not None:
-                    try:
+                retry_live_unverified = False
+                try:
+                    info = self._read_lock()
+                    if info is not None:
                         if self._try_verify_existing(info):
                             os.close(fd)
                             return None, True
-                    except DesktopInstanceConflictError:
+                        l_pid = _safe_int(info.get("launcher_pid"), 0)
+                        s_pid = _safe_int(info.get("server_pid"), 0)
+                        if (l_pid and l_pid != os.getpid() and _pid_alive(l_pid)) or (s_pid and _pid_alive(s_pid)):
+                            if time.monotonic() >= wait_deadline:
+                                raise DesktopInstanceConflictError(
+                                    f"Metadata references live PID (launcher_pid={l_pid}, server_pid={s_pid}) for {self.data_dir}, "
+                                    "and service identity could not be verified; refusing to reuse or start a second scheduler"
+                                )
+                            os.close(fd)
+                            retry_live_unverified = True
+                except BaseException:
+                    try:
                         os.close(fd)
-                        raise
-                    l_pid = _safe_int(info.get("launcher_pid"), 0)
-                    s_pid = _safe_int(info.get("server_pid"), 0)
-                    if (l_pid and l_pid != os.getpid() and _pid_alive(l_pid)) or (s_pid and _pid_alive(s_pid)):
-                        os.close(fd)
-                        if time.monotonic() >= wait_deadline:
-                            raise DesktopInstanceConflictError(
-                                f"Metadata references live PID (launcher_pid={l_pid}, server_pid={s_pid}) for {self.data_dir}, "
-                                "and service identity could not be verified; refusing to reuse or start a second scheduler"
-                            )
-                        time.sleep(0.1)
-                        continue
+                    except OSError:
+                        pass
+                    raise
+                if retry_live_unverified:
+                    time.sleep(0.1)
+                    continue
                 self._owns_lock = True
                 return fd, False
 

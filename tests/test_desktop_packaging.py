@@ -1310,8 +1310,8 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
                         side_effect=lambda url, data_dir, expected_instance_id="", expected_server_pid=0: expected_instance_id == "inst_live",
                     ),
                     mock.patch.object(
-                        desktop_launcher.subprocess,
-                        "Popen",
+                        desktop_launcher.DesktopLauncher,
+                        "_build_child_argv",
                         side_effect=AssertionError("Launcher must reuse live server_pid instead of spawning a second Hub"),
                     ),
                 ):
@@ -1351,6 +1351,20 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         finally:
             sleeper2.terminate()
             sleeper2.wait(timeout=5)
+
+    def test_acquire_kernel_ownership_releases_lock_fd_on_metadata_exception(self):
+        d3 = self.base / "fd_leak_guard_dir"
+        d3.mkdir()
+        dl = desktop_launcher.DesktopLauncher(data_dir=d3, open_browser=False)
+        with mock.patch.object(dl, "_read_lock", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                dl._acquire_kernel_ownership()
+        re_fd = hub_mod._acquire_os_file_lock(dl._server_lock_path)
+        try:
+            self.assertIsNotNone(re_fd, ".hub-server.lock fd must be released if metadata inspection raises")
+        finally:
+            if re_fd is not None:
+                os.close(re_fd)
 
 
 if __name__ == "__main__":
