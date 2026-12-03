@@ -38,9 +38,11 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", gemini_args)
         self.assertIsInstance(adapters["minimax"], MiniMaxAdapter)
         if adapters["codex"].command: self.assertIn("exec", adapters["codex"].command)
-        if adapters["claude"].command: self.assertIn("-p", adapters["claude"].argv("TEST", ROOT))
-        self.assertIn("--append-system-prompt", adapters["claude"].argv("TEST", ROOT))
-        self.assertIn("--tools", adapters["claude"].argv("TEST", ROOT))
+        if adapters["claude"].command:
+            claude_args = adapters["claude"].argv("TEST", ROOT)
+            self.assertIn("-p", claude_args)
+            self.assertIn("--append-system-prompt", claude_args)
+            self.assertIn("--tools", claude_args)
         with tempfile.TemporaryDirectory() as tmp:
             args = adapters["minimax"].argv("TEST", Path(tmp))
             self.assertIn("minimax_worker.py", args[1])

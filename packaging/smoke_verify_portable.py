@@ -69,10 +69,10 @@ def http_json(url: str, method: str = "GET", payload: dict | None = None) -> tup
         raise RuntimeError(f"{method} {url} -> HTTP {exc.code}: {body}") from exc
 
 
-def stop_proc(proc: subprocess.Popen) -> None:
+def stop_proc(proc: subprocess.Popen, use_ctrl_break: bool = False) -> None:
     if proc.poll() is None:
         try:
-            if os.name == "nt":
+            if os.name == "nt" and use_ctrl_break:
                 ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
                 if ctrl_break is not None:
                     proc.send_signal(ctrl_break)
@@ -338,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
             assert url in p_reuse.stdout, f"Expected reused stdout to contain {url}, got {p_reuse.stdout!r}"
             print("[smoke] 2nd-instance reuse & --no-reuse rejection PASSED", flush=True)
         finally:
-            stop_proc(proc)
+            stop_proc(proc, use_ctrl_break=True)
             if proc.stdout:
                 proc.stdout.close()
             if proc.stderr:

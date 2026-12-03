@@ -1199,6 +1199,7 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             stdout=sp.PIPE,
             stderr=sp.PIPE,
             text=True,
+            **({"creationflags": sp.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}),
         )
         t0 = time.monotonic()
         try:
