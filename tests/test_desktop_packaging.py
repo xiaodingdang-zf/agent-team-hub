@@ -545,8 +545,9 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             self.assertEqual(len(reusers), 1, "Second launcher must NOT delete the new lock and must safely reuse")
             self.assertEqual(race_res[0][1], race_res[1][1])
             self.assertIsNone(reusers[0]._proc)
-            # Lockfile stays 0o600 AFTER atomic replacement!
-            self.assertEqual(lock_p.stat().st_mode & 0o777, 0o600)
+            # Lockfile stays 0o600 AFTER atomic replacement on POSIX!
+            if os.name != "nt":
+                self.assertEqual(lock_p.stat().st_mode & 0o777, 0o600)
 
             # Owner-checked release: a launcher with a different lock_token MUST NOT delete the live owner's lock
             impostor = desktop_launcher.DesktopLauncher(data_dir=race_dir, open_browser=False)
@@ -647,19 +648,27 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         ):
             fh = hub_mod.Hub(root=None, adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
             try:
-                self.assertEqual(frozen_data.stat().st_mode & 0o777, 0o700)
-                self.assertEqual((frozen_data / "logs").stat().st_mode & 0o777, 0o700)
-                self.assertEqual((frozen_data / "hub.sqlite3").stat().st_mode & 0o777, 0o600)
+                if os.name != "nt":
+                    self.assertEqual(frozen_data.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual((frozen_data / "logs").stat().st_mode & 0o777, 0o700)
+                    self.assertEqual((frozen_data / "hub.sqlite3").stat().st_mode & 0o777, 0o600)
+                else:
+                    self.assertTrue((frozen_data / "hub.sqlite3").is_file())
+                    self.assertTrue((frozen_data / "logs").is_dir())
             finally:
                 fh.close()
 
-        # Source mode MUST NOT silently chmod an existing 0o755 directory
+        # Source mode MUST NOT silently chmod an existing 0o755 directory on POSIX
         src_data = self.base / "src_mode_dir"
         src_data.mkdir()
-        os.chmod(src_data, 0o755)
+        if os.name != "nt":
+            os.chmod(src_data, 0o755)
         sh = hub_mod.Hub(root=src_data, adapters={"fake_a": Adapter("fake_a", [sys.executable, FAKE], timeout=3)}, start_scheduler=False)
         try:
-            self.assertEqual(src_data.stat().st_mode & 0o777, 0o755)
+            if os.name != "nt":
+                self.assertEqual(src_data.stat().st_mode & 0o777, 0o755)
+            else:
+                self.assertTrue((src_data / "hub.sqlite3").is_file())
         finally:
             sh.close()
 
@@ -1122,11 +1131,19 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         # --- 4. Local API key file check on Windows does not conflate POSIX 0600 with Windows ACL; remote stays fail-closed ---
         kfile = self.base / "local_api.env"
         kfile.write_text("API_KEY=fake_local_key_1234\n", encoding="utf-8")
-        os.chmod(kfile, 0o644)
-        # POSIX strictly rejects 0644
-        ok_posix, reason_posix = settings_mod.check_local_secret_file(kfile)
-        self.assertFalse(ok_posix)
-        self.assertEqual(reason_posix, "bad_mode")
+        if os.name != "nt":
+            os.chmod(kfile, 0o644)
+            # POSIX strictly rejects 0644 (explicitly mock _is_windows=False so host OS never leaks)
+            with mock.patch.object(settings_mod, "_is_windows", return_value=False):
+                ok_posix, reason_posix = settings_mod.check_local_secret_file(kfile)
+                self.assertFalse(ok_posix)
+                self.assertEqual(reason_posix, "bad_mode")
+        else:
+            ok_win_host, reason_win_host = settings_mod.check_local_secret_file(kfile)
+            self.assertTrue(ok_win_host)
+            self.assertEqual(reason_win_host, "windows_unverified_acl")
+            _, fc_host, _ = settings_mod.load_revoked_bearer_state(self.base)
+            self.assertTrue(fc_host)
         # Windows local key check accepts regular file without pretending 0600 is a Windows ACL
         with mock.patch.object(settings_mod, "_is_windows", return_value=True):
             ok_win, reason_win = settings_mod.check_local_secret_file(kfile)
@@ -1164,6 +1181,66 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         for forbidden in ("macos-14", "macos-latest", "windows-latest", "ubuntu-latest", "create-dmg", "appimagetool", "iscc", "gh release"):
             self.assertNotIn(forbidden, wf)
         self.assertIn("smoke_verify_portable.py", wf)
+
+    def test_stage_2d_smoke_wait_timeout_on_silent_hanging_process(self):
+        import importlib.util
+        import subprocess as sp
+        import time
+
+        repo = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("smoke_verify_portable", repo / "packaging" / "smoke_verify_portable.py")
+        assert spec and spec.loader
+        sv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sv)
+
+        proc = sp.Popen(
+            [sys.executable, "-c", "import time; time.sleep(20)"],
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            text=True,
+        )
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError) as cm:
+                sv.wait_for_ready_url(proc, timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.5, f"wait_for_ready_url blocked too long: {elapsed:.2f}s")
+            self.assertIn("Timed out", str(cm.exception))
+        finally:
+            sv.stop_proc(proc)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object descendant cleanup requires real Windows OS")
+    def test_stage_2d_windows_job_object_cleans_grandchild_on_normal_exit_and_timeout(self):
+        import time
+
+        # 1. Normal exit path: parent spawns sleeping grandchild and exits 0 -> Job Object must kill grandchild
+        wd_ok = self.base / "win_job_ok"
+        wd_ok.mkdir()
+        ad_ok = Adapter("fake_a", [sys.executable, FAKE], timeout=5)
+        res_ok = ad_ok.run("MODE=spawn_exit", wd_ok)
+        self.assertEqual(res_ok.status, "done")
+        gc_pid_ok = int((wd_ok / "child.pid").read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and desktop_launcher._pid_alive(gc_pid_ok):
+            time.sleep(0.05)
+        self.assertFalse(desktop_launcher._pid_alive(gc_pid_ok), f"Grandchild {gc_pid_ok} survived normal exit")
+
+        # 2. Timeout / cancel path: parent spawns sleeping grandchild and sleeps -> Job Object must kill grandchild
+        wd_to = self.base / "win_job_to"
+        wd_to.mkdir()
+        ad_to = Adapter("fake_a", [sys.executable, FAKE], timeout=1)
+        res_to = ad_to.run("MODE=child", wd_to, timeout=1)
+        self.assertEqual(res_to.status, "timeout")
+        gc_pid_to = int((wd_to / "child.pid").read_text(encoding="utf-8").strip())
+        deadline2 = time.monotonic() + 3.0
+        while time.monotonic() < deadline2 and desktop_launcher._pid_alive(gc_pid_to):
+            time.sleep(0.05)
+        self.assertFalse(desktop_launcher._pid_alive(gc_pid_to), f"Grandchild {gc_pid_to} survived timeout cleanup")
 
 
 if __name__ == "__main__":

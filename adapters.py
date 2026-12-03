@@ -1,6 +1,8 @@
 """Non-interactive, bounded CLI adapters. No credential handling lives here."""
 from __future__ import annotations
 
+import ctypes
+import logging
 import os
 import json
 import re
@@ -27,6 +29,117 @@ CLAUDE_DEV_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "Bash")
 CLAUDE_DEV_DENY = ("Read(~/.config/**)", "Edit(~/.config/**)",
                    "Bash(*.config/*)", "Bash(*.env*)")   # rebuilt from the user's forbidden paths by set_forbidden()
 OWNER_NAME = "用户"   # set by the hub from settings
+
+
+class WindowsProcessJob:
+    """Windows Job Object wrapper with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so descendants are cleaned up
+    even after the direct child process exits 0. Falls back cleanly (returns None + warning) on failure.
+    """
+
+    def __init__(self, handle: int):
+        self._handle: int | None = handle
+
+    @classmethod
+    def create_for_pid(cls, pid: int) -> "WindowsProcessJob | None":
+        if os.name != "nt" or not pid or pid <= 0:
+            return None
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+            kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.SetInformationJobObject.restype = ctypes.c_int
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            h_job = kernel32.CreateJobObjectW(None, None)
+            if not h_job:
+                logging.warning("Windows CreateJobObjectW failed (err=%s); falling back to taskkill", ctypes.get_last_error())
+                return None
+
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(h_job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                err = ctypes.get_last_error()
+                kernel32.CloseHandle(h_job)
+                logging.warning("Windows SetInformationJobObject failed (err=%s); falling back to taskkill", err)
+                return None
+
+            h_proc = kernel32.OpenProcess(0x0101, 0, int(pid))  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            if not h_proc:
+                err = ctypes.get_last_error()
+                kernel32.CloseHandle(h_job)
+                logging.warning("Windows OpenProcess(%s) failed (err=%s); falling back to taskkill", pid, err)
+                return None
+            try:
+                ok = kernel32.AssignProcessToJobObject(h_job, h_proc)
+                if not ok:
+                    err = ctypes.get_last_error()
+                    kernel32.CloseHandle(h_job)
+                    logging.warning("Windows AssignProcessToJobObject(%s) failed (err=%s); falling back to taskkill", pid, err)
+                    return None
+            finally:
+                kernel32.CloseHandle(h_proc)
+            return cls(int(h_job))
+        except Exception as exc:
+            logging.warning("Windows Job Object setup failed for pid=%s (%s); falling back to taskkill", pid, exc)
+            return None
+
+    def terminate_and_close(self) -> bool:
+        handle = self._handle
+        self._handle = None
+        if not handle or os.name != "nt":
+            return False
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.TerminateJobObject.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            ok = bool(kernel32.TerminateJobObject(ctypes.c_void_p(handle), 1))
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return ok
+        except Exception as exc:
+            logging.warning("Windows TerminateJobObject failed: %s", exc)
+            return False
 
 
 def set_forbidden(paths):
@@ -375,6 +488,7 @@ class Adapter:
             p = subprocess.Popen(argv, **popen_kw)
         except OSError as exc:
             return Result("failed", "", f"Spawn failed: {type(exc).__name__}", time.monotonic() - start)
+        win_job = WindowsProcessJob.create_for_pid(p.pid) if settings_mod._is_windows() else None
         if pid_callback:
             pid_callback(p.pid)
 
@@ -443,12 +557,12 @@ class Adapter:
             p.wait(timeout=timeout or self.timeout)
         except subprocess.TimeoutExpired:
             expired = True
-            self._kill_group_and_children(p)
+            self._kill_group_and_children(p, win_job=win_job)
             try: p.wait(timeout=5)
             except subprocess.TimeoutExpired: pass
         # The CLI may exit while a descendant still holds stdout/stderr open.
         # A completed invocation must not leave a background process behind.
-        if not expired: self._kill_group_and_children(p)
+        if not expired: self._kill_group_and_children(p, win_job=win_job)
         stop_watch.set()
         if watcher is not None: watcher.join(timeout=1)
         for t in threads: t.join(timeout=5)
@@ -499,8 +613,10 @@ class Adapter:
         return Result("failed", output, stderr[-3000:], duration, bool(NETWORK_RE.search(tail)))
 
     @staticmethod
-    def _kill_group_and_children(p):
+    def _kill_group_and_children(p, win_job: WindowsProcessJob | None = None):
         if settings_mod._is_windows():
+            if win_job is not None and win_job.terminate_and_close():
+                return
             try:
                 res = subprocess.run(
                     ["taskkill", "/PID", str(p.pid), "/T", "/F"],

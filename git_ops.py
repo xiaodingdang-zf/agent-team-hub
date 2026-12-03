@@ -1040,6 +1040,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     start = time.monotonic()
     p = None
+    win_job = None
     is_win = os.name == "nt"
     try:
         if is_win:
@@ -1069,7 +1070,13 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
                 "env": env,
             }
         p = subprocess.Popen(shell_argv, **popen_kw)
+        if is_win:
+            import adapters as adapters_mod
+            win_job = adapters_mod.WindowsProcessJob.create_for_pid(p.pid)
         out, _ = p.communicate(timeout=timeout)
+        if win_job is not None:
+            win_job.terminate_and_close()
+            win_job = None
         duration = round(time.monotonic() - start, 2)
         tail = out[-MAX_VERIFY_CHARS:] if len(out) > MAX_VERIFY_CHARS else out
         return {
@@ -1084,22 +1091,25 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
     except subprocess.TimeoutExpired:
         if p is not None:
             if is_win:
-                try:
-                    res = subprocess.run(
-                        ["taskkill", "/PID", str(p.pid), "/T", "/F"],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        timeout=5,
-                    )
-                    if res.returncode != 0:
-                        p.kill()
-                except (OSError, subprocess.SubprocessError):
+                job_ok = win_job.terminate_and_close() if win_job is not None else False
+                win_job = None
+                if not job_ok:
                     try:
-                        p.kill()
-                    except OSError:
-                        pass
+                        res = subprocess.run(
+                            ["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            timeout=5,
+                        )
+                        if res.returncode != 0:
+                            p.kill()
+                    except (OSError, subprocess.SubprocessError):
+                        try:
+                            p.kill()
+                        except OSError:
+                            pass
             else:
                 try:
                     os.killpg(p.pid, 9)
@@ -1127,6 +1137,8 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
             "tree_sha": worktree_fingerprint(cwd),
         }
     except OSError as exc:
+        if win_job is not None:
+            win_job.terminate_and_close()
         return {
             "ran": True,
             "passed": False,

@@ -13,8 +13,11 @@ Verifies all Stage 2C criteria (exits non-zero on ANY failure):
 from __future__ import annotations
 
 import argparse
+import collections
+import http.server
 import json
 import os
+import queue
 import re
 import signal
 import socket
@@ -22,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -94,6 +98,127 @@ def stop_proc(proc: subprocess.Popen) -> None:
             proc.wait(timeout=5)
 
 
+def wait_for_ready_url(proc: subprocess.Popen, timeout: float = 25.0) -> tuple[str, int]:
+    """Non-blocking stdout/stderr drain with strict monotonic deadline so silent hangs never block forever."""
+    out_q: queue.Queue[str] = queue.Queue()
+    out_tail: collections.deque[str] = collections.deque(maxlen=40)
+    err_tail: collections.deque[str] = collections.deque(maxlen=40)
+
+    def _drain(stream, buf: collections.deque[str], forward: bool) -> None:
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, ""):
+                buf.append(line)
+                if forward:
+                    out_q.put(line)
+        except OSError:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_tail, True), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_tail, False), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + float(timeout)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Timed out after {timeout:.1f}s waiting for Ready URL.\n"
+                f"stdout tail: {''.join(out_tail)[-1000:]!r}\n"
+                f"stderr tail: {''.join(err_tail)[-1000:]!r}"
+            )
+        try:
+            line = out_q.get(timeout=min(0.1, remaining))
+        except queue.Empty:
+            if proc.poll() is not None:
+                t_out.join(timeout=0.5)
+                t_err.join(timeout=0.5)
+                while not out_q.empty():
+                    extra = out_q.get_nowait()
+                    m = re.search(r"(http://127\.0\.0\.1:(\d+)/)", extra)
+                    if m:
+                        return m.group(1), int(m.group(2))
+                raise RuntimeError(
+                    f"Portable binary exited early rc={proc.returncode}.\n"
+                    f"stdout tail: {''.join(out_tail)[-1000:]!r}\n"
+                    f"stderr tail: {''.join(err_tail)[-1000:]!r}"
+                )
+            continue
+        m = re.search(r"(http://127\.0\.0\.1:(\d+)/)", line)
+        if m:
+            return m.group(1), int(m.group(2))
+
+
+def verify_frozen_api_workers(exe: Path, tmp: Path) -> None:
+    """Verify frozen --run-worker minimax, openai (chat + key file), and openai --list-models (stdin key) offline."""
+    prompt_f = tmp / "frozen_worker_prompt.txt"
+    prompt_f.write_text("hello frozen worker", encoding="utf-8")
+
+    # 1. minimax worker: missing key file -> exit code 10
+    p_mm = subprocess.run(
+        [str(exe), "--run-worker", "minimax", str(tmp / "missing_mm.env"), str(prompt_f)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert p_mm.returncode == 10, f"minimax missing key expected rc=10, got {p_mm.returncode}: {p_mm.stderr!r}"
+
+    # 2 & 3. openai worker (chat via key file + --list-models via stdin) against local 127.0.0.1 stub
+    seen_auth: list[str] = []
+
+    class _StubOpenAI(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_auth.append(self.headers.get("Authorization", ""))
+            body = json.dumps({"data": [{"id": "frozen-m1"}, {"id": "frozen-m2"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            seen_auth.append(self.headers.get("Authorization", ""))
+            ln = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(ln)
+            body = json.dumps({"choices": [{"message": {"content": "frozen-openai-ok"}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubOpenAI)
+    stub_url = f"http://127.0.0.1:{stub.server_port}"
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    try:
+        key_f = tmp / "frozen_oai.env"
+        key_f.write_text("API_KEY=fake_frozen_file_key_1234\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(key_f, 0o600)
+        chat_argv = [str(exe), "--run-worker", "openai", str(key_f), stub_url, "frozen-m1", str(prompt_f)]
+        assert "fake_frozen_file_key_1234" not in " ".join(chat_argv)
+        p_chat = subprocess.run(chat_argv, capture_output=True, text=True, timeout=15)
+        assert p_chat.returncode == 0 and "frozen-openai-ok" in p_chat.stdout, f"frozen openai chat failed: rc={p_chat.returncode} out={p_chat.stdout!r} err={p_chat.stderr!r}"
+
+        list_argv = [
+            str(exe), "--run-worker", "openai",
+            "--list-models", "--protocol", "openai", "--auth", "bearer", "-", stub_url,
+        ]
+        assert "fake_frozen_stdin_key_5678" not in " ".join(list_argv)
+        p_list = subprocess.run(list_argv, input="fake_frozen_stdin_key_5678\n", capture_output=True, text=True, timeout=15)
+        assert p_list.returncode == 0 and p_list.stdout.strip().splitlines() == ["frozen-m1", "frozen-m2"], (
+            f"frozen openai --list-models failed: rc={p_list.returncode} out={p_list.stdout!r} err={p_list.stderr!r}"
+        )
+        assert "Bearer fake_frozen_file_key_1234" in seen_auth
+        assert "Bearer fake_frozen_stdin_key_5678" in seen_auth
+    finally:
+        stub.shutdown()
+        stub.server_close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Smoke-verify a portable Agent Team Hub archive")
     parser.add_argument("archive", type=Path, help="Path to portable .tar.gz or .zip archive")
@@ -129,7 +254,8 @@ def main(argv: list[str] | None = None) -> int:
             capture_output=True, text=True, timeout=15,
         )
         assert p_guard.returncode == 0, f"claude-read-guard failed: rc={p_guard.returncode} err={p_guard.stderr!r}"
-        print("[smoke] Direct frozen worker dispatch checks PASSED", flush=True)
+        verify_frozen_api_workers(exe, tmp)
+        print("[smoke] Direct frozen worker dispatch checks PASSED (fake-agent, claude-read-guard, openai, openai --list-models, minimax)", flush=True)
 
         # 2. Launch portable desktop binary with isolated user data & config dirs
         user_data = tmp / "user_data"
@@ -154,18 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         url = ""
         port = 0
         try:
-            deadline = time.monotonic() + 25.0
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    out_rest, err_rest = proc.communicate(timeout=3)
-                    raise RuntimeError(f"Portable binary exited early rc={proc.returncode}: out={out_rest}\nerr={err_rest}")
-                line = proc.stdout.readline() if proc.stdout else ""
-                m = re.search(r"(http://127\.0\.0\.1:(\d+)/)", line)
-                if m:
-                    url = m.group(1)
-                    port = int(m.group(2))
-                    break
-                time.sleep(0.05)
+            url, port = wait_for_ready_url(proc, timeout=25.0)
             assert url and port > 0, "Did not observe Ready URL from portable binary"
             print(f"[smoke] Portable binary ready at {url}", flush=True)
 
