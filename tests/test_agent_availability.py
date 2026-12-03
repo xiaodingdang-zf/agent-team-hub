@@ -147,6 +147,72 @@ class AgentAvailabilityStateMachineTests(unittest.TestCase):
         self.assertEqual(r_rec["status"], "available")
         self.assertEqual(r_rec["reason"], "")
 
+    def test_legacy_db_backfill_preserves_sticky_provider_rejected_and_recovers_probe_failed(self):
+        import sqlite3
+
+        legacy_root = self.root / "legacy_upgrade_hub"
+        legacy_root.mkdir()
+        # 1. Simulate a pre-3d46af9 SQLite DB (4-column agents table without reason column)
+        con = sqlite3.connect(legacy_root / "hub.sqlite3")
+        try:
+            con.execute("CREATE TABLE agents (name TEXT PRIMARY KEY, status TEXT NOT NULL, detail TEXT, checked_at TEXT)")
+            con.executemany(
+                "INSERT INTO agents(name, status, detail, checked_at) VALUES (?, ?, ?, '2026-01-01T00:00:00Z')",
+                [
+                    ("fake_a", "unavailable", "Provider rejected this CLI; manually check entry/account"),
+                    ("fake_b", "unavailable", "Use manual model ping to confirm provider access"),
+                    ("fake_c", "unavailable", "Version check failed or timed out"),
+                    ("fake_d", "needs_login", "Sign in manually"),
+                ],
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # 2. Reopen Hub with adapters whose check() always returns ('available', 'ok')
+        adapters = {
+            n: Adapter(n, [sys.executable, FAKE], timeout=5)
+            for n in ("fake_a", "fake_b", "fake_c", "fake_d")
+        }
+        upgraded = Hub(legacy_root, adapters, start_scheduler=False)
+        UpH = type("UpH", (Handler,), {"hub": upgraded, "remote_token": None, "_remote_listener": False, "log_message": lambda *a: None})
+        up_srv = ThreadingHTTPServer(("127.0.0.1", 0), UpH)
+        up_port = up_srv.server_port
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+        try:
+            rows = {
+                r["name"]: dict(r)
+                for r in upgraded.db.execute("SELECT name, status, detail, reason FROM agents").fetchall()
+            }
+            # Both legacy provider-rejected rows remain sticky unavailable with reason='provider_rejected'
+            self.assertEqual(rows["fake_a"]["status"], "unavailable")
+            self.assertEqual(rows["fake_a"]["reason"], "provider_rejected")
+            self.assertEqual(rows["fake_b"]["status"], "unavailable")
+            self.assertEqual(rows["fake_b"]["reason"], "provider_rejected")
+            # Ordinary legacy probe-failure row ('Version check failed or timed out') auto-recovers to available!
+            self.assertEqual(rows["fake_c"]["status"], "available")
+            self.assertEqual(rows["fake_c"]["reason"], "")
+            # Legacy needs_login row is backfilled to reason='auth' and stays sticky
+            self.assertEqual(rows["fake_d"]["status"], "needs_login")
+            self.assertEqual(rows["fake_d"]["reason"], "auth")
+
+            # Manual /ping on both backfilled provider_rejected agents recovers them to available
+            for target_name in ("fake_a", "fake_b"):
+                c = http.client.HTTPConnection("127.0.0.1", up_port, timeout=10)
+                c.request("POST", f"/api/agents/{target_name}/ping", body=b"{}", headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{up_port}"})
+                resp = c.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                c.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(body["status"], "done")
+                after = dict(upgraded.db.execute("SELECT status, reason FROM agents WHERE name=?", (target_name,)).fetchone())
+                self.assertEqual(after["status"], "available")
+                self.assertEqual(after["reason"], "")
+        finally:
+            up_srv.shutdown()
+            up_srv.server_close()
+            upgraded.close()
+
 
 if __name__ == "__main__":
     unittest.main()

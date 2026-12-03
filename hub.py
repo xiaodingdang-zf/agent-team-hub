@@ -561,6 +561,11 @@ class Hub:
             for column, definition in columns.items():
                 if column not in existing:
                     self.db.execute(f'ALTER TABLE {table} ADD COLUMN "{column}" {definition}')
+        self.db.execute(
+            "UPDATE agents SET reason='provider_rejected' WHERE status='unavailable' AND reason='' "
+            "AND (detail LIKE 'Provider rejected%' OR detail='Use manual model ping to confirm provider access')"
+        )
+        self.db.execute("UPDATE agents SET reason='auth' WHERE status='needs_login' AND reason=''")
         first_seen = {name for name in self.adapters if not self.db.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone()}
         self._recover_running()
         self._check_agents()
