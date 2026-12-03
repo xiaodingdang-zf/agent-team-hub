@@ -214,6 +214,7 @@ def wait_for_http_ready(url: str, proc: subprocess.Popen | None = None, timeout:
 class DesktopLauncher:
     LOCK_FILENAME = ".desktop-instance.lock"
     SERVER_LOCK_FILENAME = ".hub-server.lock"
+    STARTUP_LOCK_FILENAME = ".hub-startup.lock"
 
     def __init__(
         self,
@@ -245,6 +246,7 @@ class DesktopLauncher:
         self._ready_dir: tempfile.TemporaryDirectory[str] | None = None
         self._lock_path: Path = self.data_dir / self.LOCK_FILENAME
         self._server_lock_path: Path = self.data_dir / self.SERVER_LOCK_FILENAME
+        self._startup_lock_path: Path = self.data_dir / self.STARTUP_LOCK_FILENAME
         self._lock_token: str = secrets.token_hex(16)
         self._owns_lock: bool = False
         self.reused_existing: bool = False
@@ -390,77 +392,100 @@ class DesktopLauncher:
             argv.append("--fake-agents")
         return argv
 
+    def _acquire_windows_startup_lock(self) -> int:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.startup_timeout
+        while True:
+            fd = hub_mod._acquire_os_file_lock(self._startup_lock_path)
+            if fd is not None:
+                return fd
+            if time.monotonic() >= deadline:
+                raise DesktopInstanceConflictError(
+                    f"Timed out waiting for Windows startup lock {self._startup_lock_path} for {self.data_dir}"
+                )
+            time.sleep(0.05)
+
     def start(self) -> str:
         if self._proc is not None and self._proc.poll() is None:
             return self.url
-        lock_fd, reused = self._acquire_kernel_ownership()
-        if reused:
-            if self.open_browser:
-                self.browser_opener(self.url)
-            return self.url
-        self._ready_dir = tempfile.TemporaryDirectory(prefix="ath_desktop_")
-        ready_file = Path(self._ready_dir.name) / "ready.json"
-        requested_port = choose_launch_port(self.preferred_port)
-        env = dict(os.environ)
-        env["AGENT_HUB_DATA_DIR"] = str(self.data_dir)
-        if self.config_dir is not None:
-            env["AGENT_HUB_CONFIG"] = str(self.config_dir)
-        if self.fake_agents:
-            env["HUB_TEST_MODE"] = "1"
+        startup_lock_fd: int | None = None
+        if hub_mod._is_windows():
+            startup_lock_fd = self._acquire_windows_startup_lock()
         try:
-            self._write_lock_atomic(self._initial_lock_payload())
-            popen_kwargs: dict = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
-                "text": True,
-                "env": env,
-            }
-            if hub_mod._is_windows():
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            lock_fd, reused = self._acquire_kernel_ownership()
+            if reused:
+                if self.open_browser:
+                    self.browser_opener(self.url)
+                return self.url
+            self._ready_dir = tempfile.TemporaryDirectory(prefix="ath_desktop_")
+            ready_file = Path(self._ready_dir.name) / "ready.json"
+            requested_port = choose_launch_port(self.preferred_port)
+            env = dict(os.environ)
+            env["AGENT_HUB_DATA_DIR"] = str(self.data_dir)
+            if self.config_dir is not None:
+                env["AGENT_HUB_CONFIG"] = str(self.config_dir)
+            if self.fake_agents:
+                env["HUB_TEST_MODE"] = "1"
+            try:
+                self._write_lock_atomic(self._initial_lock_payload())
+                popen_kwargs: dict = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "env": env,
+                }
+                if hub_mod._is_windows():
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    if lock_fd is not None:
+                        os.close(lock_fd)
+                        lock_fd = None
+                    argv = self._build_child_argv(requested_port, ready_file, lock_fd=None)
+                else:
+                    assert lock_fd is not None
+                    os.set_inheritable(lock_fd, True)
+                    popen_kwargs["pass_fds"] = (lock_fd,)
+                    argv = self._build_child_argv(requested_port, ready_file, lock_fd=lock_fd)
+                self._proc = subprocess.Popen(argv, **popen_kwargs)
+                self.child_pid = self._proc.pid
+                # Parent immediately closes its copy of lock_fd; child Hub now continuously holds the kernel lock!
                 if lock_fd is not None:
                     os.close(lock_fd)
                     lock_fd = None
-                argv = self._build_child_argv(requested_port, ready_file, lock_fd=None)
-            else:
-                assert lock_fd is not None
-                os.set_inheritable(lock_fd, True)
-                popen_kwargs["pass_fds"] = (lock_fd,)
-                argv = self._build_child_argv(requested_port, ready_file, lock_fd=lock_fd)
-            self._proc = subprocess.Popen(argv, **popen_kwargs)
-            self.child_pid = self._proc.pid
-            # Parent immediately closes its copy of lock_fd; child Hub now continuously holds the kernel lock!
-            if lock_fd is not None:
-                os.close(lock_fd)
-                lock_fd = None
-            if self._on_after_popen is not None:
-                self._on_after_popen()
-            info = wait_for_ready_file(ready_file, self._proc, timeout=self.startup_timeout)
-            self.actual_port = int(info["port"])
-            self.instance_id = str(info.get("instance_id") or "")
-            self.url = f"http://127.0.0.1:{self.actual_port}/"
-            wait_for_http_ready(self.url, proc=self._proc, timeout=self.startup_timeout)
-            self._write_lock_atomic(
-                {
-                    "lock_token": self._lock_token,
-                    "launcher_pid": os.getpid(),
-                    "server_pid": self.child_pid,
-                    "instance_id": self.instance_id,
-                    "host": "127.0.0.1",
-                    "port": self.actual_port,
-                    "url": self.url,
-                    "data_dir": str(self.data_dir),
-                    "created_at": time.time(),
-                }
-            )
-        except Exception:
-            if lock_fd is not None:
+                if self._on_after_popen is not None:
+                    self._on_after_popen()
+                info = wait_for_ready_file(ready_file, self._proc, timeout=self.startup_timeout)
+                self.actual_port = int(info["port"])
+                self.instance_id = str(info.get("instance_id") or "")
+                self.url = f"http://127.0.0.1:{self.actual_port}/"
+                wait_for_http_ready(self.url, proc=self._proc, timeout=self.startup_timeout)
+                self._write_lock_atomic(
+                    {
+                        "lock_token": self._lock_token,
+                        "launcher_pid": os.getpid(),
+                        "server_pid": self.child_pid,
+                        "instance_id": self.instance_id,
+                        "host": "127.0.0.1",
+                        "port": self.actual_port,
+                        "url": self.url,
+                        "data_dir": str(self.data_dir),
+                        "created_at": time.time(),
+                    }
+                )
+            except Exception:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                self.stop()
+                raise
+        finally:
+            if startup_lock_fd is not None:
                 try:
-                    os.close(lock_fd)
+                    os.close(startup_lock_fd)
                 except OSError:
                     pass
-            self.stop()
-            raise
         if self.open_browser:
             self.browser_opener(self.url)
         return self.url

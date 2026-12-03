@@ -1081,12 +1081,17 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         self.assertTrue(r_ok["passed"])
         self.assertIn("VERIFY_OK", r_ok["output"])
 
+        r_sp = git_ops.run_verify_command(f'"{sys.executable}" -c "print(\'A B\')"', vdir, timeout=10)
+        self.assertTrue(r_sp["ran"])
+        self.assertTrue(r_sp["passed"])
+        self.assertIn("A B", r_sp["output"])
+
         r_to = git_ops.run_verify_command(f'"{sys.executable}" -c "import time; time.sleep(10)"', vdir, timeout=1)
         self.assertTrue(r_to["ran"])
         self.assertFalse(r_to["passed"])
         self.assertEqual(r_to["exit_code"], -1)
 
-        # Windows branch of run_verify_command uses COMSPEC /d /c and taskkill on timeout
+        # Windows branch of run_verify_command passes raw cmd string ("<comspec>" /d /s /c "<cmd>") without \" escaping
         win_popen_calls = []
         win_tk_calls = []
         mock_vp = mock.MagicMock()
@@ -1094,14 +1099,17 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         mock_vp.communicate.side_effect = sp.TimeoutExpired("cmd", 1)
         with (
             mock.patch.object(git_ops.os, "name", "nt"),
+            mock.patch.dict(git_ops.os.environ, {"COMSPEC": r"C:\Windows\System32\cmd.exe"}),
             mock.patch.object(git_ops, "worktree_fingerprint", return_value="abc"),
             mock.patch.object(git_ops.subprocess, "Popen", side_effect=lambda argv, **kw: (win_popen_calls.append((argv, kw)), mock_vp)[1]),
             mock.patch.object(git_ops.subprocess, "run", side_effect=lambda cmd, **kw: (win_tk_calls.append(cmd), sp.CompletedProcess(cmd, 0, "", ""))[1]),
         ):
-            r_wto = git_ops.run_verify_command("echo hi", str(vdir), timeout=1)
+            r_wto = git_ops.run_verify_command('python -c "print(\'A B\')"', str(vdir), timeout=1)
         self.assertFalse(r_wto["passed"])
         self.assertEqual(r_wto["exit_code"], -1)
-        self.assertEqual(win_popen_calls[0][0][1:3], ["/d", "/c"])
+        self.assertIsInstance(win_popen_calls[0][0], str)
+        self.assertEqual(win_popen_calls[0][0], '"C:\\Windows\\System32\\cmd.exe" /d /s /c "python -c "print(\'A B\')""')
+        self.assertNotIn('\\"', win_popen_calls[0][0])
         self.assertNotIn("start_new_session", win_popen_calls[0][1])
         self.assertIn("creationflags", win_popen_calls[0][1])
         self.assertEqual(win_tk_calls, [["taskkill", "/PID", "88888", "/T", "/F"]])

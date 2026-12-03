@@ -1044,7 +1044,8 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
     is_win = os.name == "nt"
     try:
         if is_win:
-            shell_argv = [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/c", cmd]
+            comspec = os.environ.get("COMSPEC") or "cmd.exe"
+            shell_cmd = f'"{comspec}" /d /s /c "{cmd}"'
             popen_kw = {
                 "cwd": str(cwd),
                 "stdin": subprocess.DEVNULL,
@@ -1057,7 +1058,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
                 "env": env,
             }
         else:
-            shell_argv = ["/bin/sh", "-c", cmd]
+            shell_cmd = ["/bin/sh", "-c", cmd]
             popen_kw = {
                 "cwd": str(cwd),
                 "stdin": subprocess.DEVNULL,
@@ -1069,7 +1070,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
                 "start_new_session": True,
                 "env": env,
             }
-        p = subprocess.Popen(shell_argv, **popen_kw)
+        p = subprocess.Popen(shell_cmd, **popen_kw)
         if is_win:
             import adapters as adapters_mod
             win_job = adapters_mod.WindowsProcessJob.create_for_pid(p.pid)
