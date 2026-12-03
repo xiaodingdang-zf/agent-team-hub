@@ -555,6 +555,7 @@ class Hub:
             "messages": {"round": "INTEGER NOT NULL DEFAULT 0", "speaker": "TEXT", "visible_transcript_hash": "TEXT", "event_at": "REAL", "attachments": "TEXT NOT NULL DEFAULT '[]'", "kind": "TEXT NOT NULL DEFAULT ''", "sub_index": "INTEGER NOT NULL DEFAULT -1",
                          "verify_result": "TEXT NOT NULL DEFAULT ''", "usage_json": "TEXT NOT NULL DEFAULT ''", "tools_json": "TEXT NOT NULL DEFAULT '[]'", "pinned": "INTEGER NOT NULL DEFAULT 0", "model_used": "TEXT NOT NULL DEFAULT ''"},
             "schedules": {"model_overrides": "TEXT NOT NULL DEFAULT '{}'", "inherit_files": "TEXT NOT NULL DEFAULT '[]'"},
+            "agents": {"reason": "TEXT NOT NULL DEFAULT ''"},
         }.items():
             existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             for column, definition in columns.items():
@@ -571,7 +572,14 @@ class Hub:
             for name in first_seen:
                 if name in initial and name in self.adapters:
                     item = initial[name]
-                    self.db.execute("UPDATE agents SET status=?,detail=? WHERE name=?", (item["status"], item["detail"], name))
+                    ist = str(item.get("status") or "")
+                    idet = str(item.get("detail") or "")
+                    ireason = (
+                        "auth" if ist == "needs_login"
+                        else ("provider_rejected" if ist == "unavailable" and ("reject" in idet.lower() or "ping" in idet.lower())
+                              else ("probe_failed" if ist == "unavailable" else ""))
+                    )
+                    self.db.execute("UPDATE agents SET status=?,detail=?,reason=? WHERE name=?", (ist, idet, ireason, name))
         self._heartbeat()
         self.thread = None
         if start_scheduler:
@@ -772,14 +780,19 @@ class Hub:
     def _check_agents(self):
         for name, adapter in self.adapters.items():
             status, detail = adapter.check()
+            reason = "auth" if status == "needs_login" else ("probe_failed" if status == "unavailable" else "")
             with self.lock:
-                old = self.db.execute("SELECT status FROM agents WHERE name=?", (name,)).fetchone()
-                if old and old["status"] in ("needs_login", "unavailable"):
-                    status = old["status"]
-                    detail = self.db.execute("SELECT detail FROM agents WHERE name=?", (name,)).fetchone()[0]
-                self.db.execute("INSERT INTO agents(name,status,detail,checked_at) VALUES(?,?,?,?) "
-                                "ON CONFLICT(name) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at",
-                                (name, status, detail, now()))
+                old = self.db.execute("SELECT status, detail, reason FROM agents WHERE name=?", (name,)).fetchone()
+                if old and (
+                    old["status"] == "needs_login"
+                    or (old["status"] == "unavailable" and (old["reason"] or "") == "provider_rejected")
+                ):
+                    status, detail, reason = old["status"], old["detail"], (old["reason"] or ("auth" if old["status"] == "needs_login" else "provider_rejected"))
+                self.db.execute(
+                    "INSERT INTO agents(name,status,detail,checked_at,reason) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at,reason=excluded.reason",
+                    (name, status, detail, now(), reason),
+                )
 
     def _heartbeat(self):
         with self.lock:
@@ -1676,9 +1689,9 @@ class Hub:
         if status == "queued": return
         if status == "needs_login":
             detail = "Check minimax.env" if name == "minimax" else "Sign in manually"
-            self.db.execute("UPDATE agents SET status='needs_login',detail=?,checked_at=? WHERE name=?", (detail, now(), name))
+            self.db.execute("UPDATE agents SET status='needs_login',detail=?,checked_at=?,reason='auth' WHERE name=?", (detail, now(), name))
         elif result.disable_agent:
-            self.db.execute("UPDATE agents SET status='unavailable',detail='Provider rejected this CLI; manually check entry/account',checked_at=? WHERE name=?", (now(), name))
+            self.db.execute("UPDATE agents SET status='unavailable',detail='Provider rejected this CLI; manually check entry/account',checked_at=?,reason='provider_rejected' WHERE name=?", (now(), name))
         if task["mode"] == "discuss":
             self._advance_discuss(task, m, status)
         elif task["mode"] == "auto":
@@ -2273,8 +2286,9 @@ class Hub:
             self.custom[name] = spec
             self.adapters[name] = custom_adapter(spec, settings_mod.key_file(name))
             status, detail = self.adapters[name].check()
-            self.db.execute("INSERT INTO agents(name,status,detail,checked_at) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at",
-                            (name, status, detail, now()))
+            reason = "auth" if status == "needs_login" else ("probe_failed" if status == "unavailable" else "")
+            self.db.execute("INSERT INTO agents(name,status,detail,checked_at,reason) VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at,reason=excluded.reason",
+                            (name, status, detail, now(), reason))
         return self.settings_view()
 
     def list_models(self, data: dict) -> dict:
@@ -6039,8 +6053,12 @@ class Handler(BaseHTTPRequestHandler):
                 adapter = self.hub.adapters.get(name)
                 with self.hub.lock:
                     row = self.hub.db.execute("SELECT status FROM agents WHERE name=?", (name,)).fetchone()
-                    if not adapter or not row or row["status"] not in ("available", "unavailable") or name in self.hub.active:
-                        raise ValueError("Agent unavailable or busy")
+                    if not adapter or not row:
+                        raise ValueError("Unknown agent")
+                    if name in self.hub.active:
+                        raise ValueError("Agent is busy")
+                    if row["status"] not in ("available", "unavailable", "needs_login"):
+                        raise ValueError("Agent does not support manual ping")
                     self.hub.active.add(name)
                 try:
                     result = adapter.run("Reply with exactly OK. Do not use tools.", self.hub.root / "runs" / "manual-pings" / name, timeout=30)
@@ -6049,24 +6067,25 @@ class Handler(BaseHTTPRequestHandler):
                 if result.status == "needs_login":
                     with self.hub.lock:
                         detail = "Check minimax.env" if name == "minimax" else "Sign in manually"
-                        self.hub.db.execute("UPDATE agents SET status='needs_login',detail=? WHERE name=?", (detail, name))
+                        self.hub.db.execute("UPDATE agents SET status='needs_login',detail=?,checked_at=?,reason='auth' WHERE name=?", (detail, now(), name))
                 elif result.status == "done":
                     with self.hub.lock:
-                        self.hub.db.execute("UPDATE agents SET status='available',detail='Manual model ping passed',checked_at=? WHERE name=?", (now(), name))
+                        self.hub.db.execute("UPDATE agents SET status='available',detail='Manual model ping passed',checked_at=?,reason='' WHERE name=?", (now(), name))
                 elif result.disable_agent:
                     with self.hub.lock:
-                        self.hub.db.execute("UPDATE agents SET status='unavailable',detail='Provider rejected this CLI',checked_at=? WHERE name=?", (now(), name))
+                        self.hub.db.execute("UPDATE agents SET status='unavailable',detail='Provider rejected this CLI',checked_at=?,reason='provider_rejected' WHERE name=?", (now(), name))
                 result_detail = result.output[-160:] if result.status == "done" else result.stderr_tail[-160:]
                 result = {"status": result.status, "detail": result_detail}
             elif path.endswith("/check"):
                 name = path.split("/")[3]
                 if name not in self.hub.adapters: raise ValueError("Unknown agent")
                 status, detail = self.hub.adapters[name].auth_check()
+                reason = "auth" if status == "needs_login" else ("probe_failed" if status == "unavailable" else "")
                 with self.hub.lock:
-                    old = self.hub.db.execute("SELECT status FROM agents WHERE name=?", (name,)).fetchone()
-                    if old and old["status"] == "unavailable" and status == "available":
-                        status, detail = "unavailable", "Use manual model ping to confirm provider access"
-                    self.hub.db.execute("UPDATE agents SET status=?,detail=?,checked_at=? WHERE name=?", (status, detail, now(), name))
+                    old = self.hub.db.execute("SELECT status, reason FROM agents WHERE name=?", (name,)).fetchone()
+                    if old and old["status"] == "unavailable" and (old["reason"] or "") == "provider_rejected" and status == "available":
+                        status, detail, reason = "unavailable", "Use manual model ping to confirm provider access", "provider_rejected"
+                    self.hub.db.execute("UPDATE agents SET status=?,detail=?,checked_at=?,reason=? WHERE name=?", (status, detail, now(), reason, name))
                 result = {"status": status, "detail": detail}
             else: return self._send(404, {"error": "Not found"})
             self._send(200, result)

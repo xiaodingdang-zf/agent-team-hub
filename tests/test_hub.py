@@ -72,7 +72,7 @@ class HubTests(unittest.TestCase):
     def test_pipeline_preserves_original_goal_at_each_step(self):
         self.hub.adapters["fake_c"] = Adapter("fake_c", [sys.executable, FAKE], timeout=1)
         with self.hub.lock:
-            self.hub.db.execute("INSERT INTO agents VALUES('fake_c','available','test',NULL)")
+            self.hub.db.execute("INSERT INTO agents(name,status,detail,checked_at) VALUES('fake_c','available','test',NULL)")
         goal = "MODE=ok; original target marker"
         tid = self.hub.create_task("three", goal, ["fake_a", "fake_b", "fake_c"], "pipeline")
         task, msgs = wait_terminal(self.hub, tid)
