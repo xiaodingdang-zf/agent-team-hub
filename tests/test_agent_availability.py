@@ -27,7 +27,8 @@ FAKE = str(Path(__file__).resolve().parent / "fake_agent.py")
 def wait_terminal(hub: Hub, tid: str, timeout: float = 10.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        row = hub.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+        with hub.lock:
+            row = hub.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
         if row and row["status"] in ("done", "failed", "cancelled", "hop_limit", "waiting_user"):
             return dict(row)
         time.sleep(0.05)

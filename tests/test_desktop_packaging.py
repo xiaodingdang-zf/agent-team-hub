@@ -495,19 +495,24 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         )
         os.chmod(lock_p, 0o600)
 
-        reclaim_barrier = threading.Barrier(2)
-        entered = [0]
-        ent_lock = threading.Lock()
+        if os.name == "nt":
+            on_before_reclaim_cb = None
+        else:
+            reclaim_barrier = threading.Barrier(2)
+            entered = [0]
+            ent_lock = threading.Lock()
 
-        def sync_before_reclaim():
-            with ent_lock:
-                if entered[0] < 2:
-                    entered[0] += 1
-                    should_wait = True
-                else:
-                    should_wait = False
-            if should_wait:
-                reclaim_barrier.wait(timeout=5.0)
+            def sync_before_reclaim():
+                with ent_lock:
+                    if entered[0] < 2:
+                        entered[0] += 1
+                        should_wait = True
+                    else:
+                        should_wait = False
+                if should_wait:
+                    reclaim_barrier.wait(timeout=5.0)
+
+            on_before_reclaim_cb = sync_before_reclaim
 
         race_res: list[tuple[desktop_launcher.DesktopLauncher, str | None, Exception | None]] = []
         r_lock = threading.Lock()
@@ -521,7 +526,7 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
                 fake_agents=True,
                 reuse_existing=True,
                 startup_timeout=12.0,
-                on_before_reclaim=sync_before_reclaim,
+                on_before_reclaim=on_before_reclaim_cb,
             )
             try:
                 u = dl.start()
@@ -762,7 +767,11 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             c_dir.mkdir()
             (c_dir / desktop_launcher.DesktopLauncher.LOCK_FILENAME).write_bytes(lock_bytes)
             (c_dir / desktop_launcher.DesktopLauncher.SERVER_LOCK_FILENAME).write_bytes(lock_bytes)
-            barrier = threading.Barrier(2)
+            if os.name == "nt":
+                on_before_reclaim_cb = None
+            else:
+                barrier = threading.Barrier(2)
+                on_before_reclaim_cb = lambda: barrier.wait(timeout=5.0)
             out: list[tuple[desktop_launcher.DesktopLauncher, str | None, Exception | None]] = []
             olock = threading.Lock()
 
@@ -775,7 +784,7 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
                     fake_agents=True,
                     reuse_existing=True,
                     startup_timeout=12.0,
-                    on_before_reclaim=lambda: barrier.wait(timeout=5.0),
+                    on_before_reclaim=on_before_reclaim_cb,
                 )
                 try:
                     u = dl.start()
