@@ -142,6 +142,74 @@ class WindowsProcessJob:
             return False
 
 
+CREATE_SUSPENDED = 0x00000004
+
+
+def resume_process_threads(pid: int) -> bool:
+    """Resume all threads of `pid` created with CREATE_SUSPENDED via Toolhelp32 + OpenThread + ResumeThread."""
+    if os.name != "nt" or not pid or pid <= 0:
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _THREADENTRY32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ThreadID", ctypes.c_uint32),
+                ("th32OwnerProcessID", ctypes.c_uint32),
+                ("tpBasePri", ctypes.c_int32),
+                ("tpDeltaPri", ctypes.c_int32),
+                ("dwFlags", ctypes.c_uint32),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Thread32First.restype = ctypes.c_int
+        kernel32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Thread32Next.restype = ctypes.c_int
+        kernel32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
+        kernel32.ResumeThread.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        h_snap = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+        if not h_snap or h_snap == invalid_handle:
+            return False
+        resumed = 0
+        try:
+            te = _THREADENTRY32()
+            te.dwSize = ctypes.sizeof(_THREADENTRY32)
+            if not kernel32.Thread32First(ctypes.c_void_p(h_snap), ctypes.byref(te)):
+                return False
+            target_pid = int(pid)
+            while True:
+                if te.th32OwnerProcessID == target_pid:
+                    h_thread = kernel32.OpenThread(0x0002, 0, te.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                    if not h_thread:
+                        return False
+                    try:
+                        prev_count = kernel32.ResumeThread(ctypes.c_void_p(h_thread))
+                    finally:
+                        kernel32.CloseHandle(ctypes.c_void_p(h_thread))
+                    if prev_count == 0xFFFFFFFF:
+                        return False
+                    resumed += 1
+                te.dwSize = ctypes.sizeof(_THREADENTRY32)
+                if not kernel32.Thread32Next(ctypes.c_void_p(h_snap), ctypes.byref(te)):
+                    break
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(h_snap))
+        return resumed > 0
+    except Exception as exc:
+        logging.warning("Windows resume_process_threads failed for pid=%s (%s)", pid, exc)
+        return False
+
+
 def set_forbidden(paths):
     """Rebuild Claude's dev-mode deny rules from the user's forbidden paths (always keeping ~/.config protected)."""
     global CLAUDE_DEV_DENY
@@ -482,13 +550,29 @@ class Adapter:
                 "env": env,
             }
             if settings_mod._is_windows():
-                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | CREATE_SUSPENDED
             else:
                 popen_kw["start_new_session"] = True
             p = subprocess.Popen(argv, **popen_kw)
         except OSError as exc:
             return Result("failed", "", f"Spawn failed: {type(exc).__name__}", time.monotonic() - start)
-        win_job = WindowsProcessJob.create_for_pid(p.pid) if settings_mod._is_windows() else None
+        win_job = None
+        if settings_mod._is_windows():
+            win_job = WindowsProcessJob.create_for_pid(p.pid)
+            if not resume_process_threads(p.pid):
+                Adapter._kill_group_and_children(p, win_job=win_job)
+                win_job = None
+                try:
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
+                for pipe in (p.stdout, p.stderr):
+                    if pipe:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                return Result("failed", "", "Resume suspended process failed", time.monotonic() - start)
         if pid_callback:
             pid_callback(p.pid)
 

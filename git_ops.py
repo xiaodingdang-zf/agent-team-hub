@@ -1054,7 +1054,7 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
                 "text": True,
                 "encoding": "utf-8",
                 "errors": "replace",
-                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | 0x00000004,
                 "env": env,
             }
         else:
@@ -1074,6 +1074,32 @@ def run_verify_command(command: str, cwd: Path | str, timeout: int = 120) -> dic
         if is_win:
             import adapters as adapters_mod
             win_job = adapters_mod.WindowsProcessJob.create_for_pid(p.pid)
+            if not adapters_mod.resume_process_threads(p.pid):
+                job_ok = win_job.terminate_and_close() if win_job is not None else False
+                win_job = None
+                if not job_ok:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+                try:
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
+                if p.stdout:
+                    try:
+                        p.stdout.close()
+                    except OSError:
+                        pass
+                return {
+                    "ran": True,
+                    "passed": False,
+                    "exit_code": -1,
+                    "duration": round(time.monotonic() - start, 2),
+                    "command": cmd,
+                    "output": "Resume suspended process failed",
+                    "tree_sha": worktree_fingerprint(cwd),
+                }
         out, _ = p.communicate(timeout=timeout)
         if win_job is not None:
             win_job.terminate_and_close()

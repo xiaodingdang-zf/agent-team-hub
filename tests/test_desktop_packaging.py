@@ -1110,6 +1110,7 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             mock.patch.object(git_ops.os, "name", "nt"),
             mock.patch.dict(git_ops.os.environ, {"COMSPEC": r"C:\Windows\System32\cmd.exe"}),
             mock.patch.object(git_ops, "worktree_fingerprint", return_value="abc"),
+            mock.patch.object(adapters_mod, "resume_process_threads", return_value=True),
             mock.patch.object(git_ops.subprocess, "Popen", side_effect=lambda argv, **kw: (win_popen_calls.append((argv, kw)), mock_vp)[1]),
             mock.patch.object(git_ops.subprocess, "run", side_effect=lambda cmd, **kw: (win_tk_calls.append(cmd), sp.CompletedProcess(cmd, 0, "", ""))[1]),
         ):
@@ -1595,6 +1596,110 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             self.assertTrue(ok_fix)
             self.assertEqual(reason_fix, "ok")
             self.assertTrue(settings_mod._windows_acl_is_private(kpath))
+
+
+    def test_windows_suspended_popen_order_and_resume_failure_mocked(self):
+        import io
+        import adapters as adapters_mod
+
+        wd = self.base / "win_suspend_mock_wd"
+        wd.mkdir()
+        ad = Adapter("fake_a", [sys.executable, FAKE], timeout=5)
+        order: list[str] = []
+        seen_flags: list[int] = []
+
+        def _make_pipe(data: bytes):
+            r_fd, w_fd = os.pipe()
+            if data:
+                os.write(w_fd, data)
+            os.close(w_fd)
+            return os.fdopen(r_fd, "rb", buffering=0)
+
+        class _FakeProc:
+            def __init__(self, pid=54321, with_pipes=True):
+                self.pid = pid
+                self.stdout = _make_pipe(b"resumed_output\n") if with_pipes else io.BytesIO(b"")
+                self.stderr = _make_pipe(b"") if with_pipes else io.BytesIO(b"")
+                self.returncode = 0
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+
+            def communicate(self, timeout=None):
+                return ("", "")
+
+        def _fake_popen(argv, **kw):
+            seen_flags.append(int(kw.get("creationflags", 0)))
+            return _FakeProc()
+
+        def _fake_job(pid):
+            order.append("job")
+            return None
+
+        def _fake_resume_ok(pid):
+            order.append("resume")
+            return True
+
+        with (
+            mock.patch.object(settings_mod, "_is_windows", return_value=True),
+            mock.patch.object(adapters_mod.subprocess, "Popen", side_effect=_fake_popen),
+            mock.patch.object(adapters_mod.WindowsProcessJob, "create_for_pid", side_effect=_fake_job),
+            mock.patch.object(adapters_mod, "resume_process_threads", side_effect=_fake_resume_ok),
+            mock.patch.object(adapters_mod.Adapter, "_kill_group_and_children"),
+        ):
+            res = ad.run("hello", wd, pid_callback=lambda pid: order.append(f"pid:{pid}"))
+        self.assertEqual(res.status, "done")
+        self.assertTrue(seen_flags and (seen_flags[0] & adapters_mod.CREATE_SUSPENDED) == adapters_mod.CREATE_SUSPENDED)
+        self.assertEqual(order, ["job", "resume", "pid:54321"])
+
+        fail_calls: list[str] = []
+        with (
+            mock.patch.object(settings_mod, "_is_windows", return_value=True),
+            mock.patch.object(adapters_mod.subprocess, "Popen", side_effect=_fake_popen),
+            mock.patch.object(adapters_mod.WindowsProcessJob, "create_for_pid", return_value=None),
+            mock.patch.object(adapters_mod, "resume_process_threads", return_value=False),
+            mock.patch.object(adapters_mod.Adapter, "_kill_group_and_children", side_effect=lambda p, win_job=None: fail_calls.append("killed")),
+        ):
+            res_fail = ad.run("hello", wd, pid_callback=lambda pid: fail_calls.append("pid_cb"))
+        self.assertEqual(res_fail.status, "failed")
+        self.assertEqual(fail_calls, ["killed"])
+
+        import git_ops
+        v_flags: list[int] = []
+        v_proc = _FakeProc(pid=65432, with_pipes=False)
+        v_proc.stdout = io.StringIO("")
+        with (
+            mock.patch.object(git_ops.os, "name", "nt"),
+            mock.patch.object(git_ops.subprocess, "Popen", side_effect=lambda *a, **kw: (v_flags.append(int(kw.get("creationflags", 0))), v_proc)[1]),
+            mock.patch.object(adapters_mod.WindowsProcessJob, "create_for_pid", return_value=None),
+            mock.patch.object(adapters_mod, "resume_process_threads", return_value=False),
+            mock.patch.object(git_ops, "worktree_fingerprint", return_value="sha"),
+        ):
+            vres = git_ops.run_verify_command("echo hi", wd, timeout=5)
+        self.assertTrue(v_flags and (v_flags[0] & adapters_mod.CREATE_SUSPENDED) == adapters_mod.CREATE_SUSPENDED)
+        self.assertTrue(v_proc.killed)
+        self.assertFalse(vres["passed"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only suspended Job Object test")
+    def test_windows_suspended_job_cleans_grandchild_and_captures_output(self):
+        import time
+
+        wd = self.base / "win_suspend_real_wd"
+        wd.mkdir()
+        ad = Adapter("fake_a", [sys.executable, FAKE], timeout=10)
+        res = ad.run("MODE=spawn_exit", wd)
+        self.assertEqual(res.status, "done", res.error)
+        self.assertIn("parent finished", res.text)
+        gpid = int((wd / "child.pid").read_text(encoding="utf-8").strip())
+        time.sleep(0.2)
+        self.assertFalse(desktop_launcher._pid_alive(gpid), f"Grandchild {gpid} should be terminated by Job Object")
 
 
 if __name__ == "__main__":
