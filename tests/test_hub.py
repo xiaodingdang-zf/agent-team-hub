@@ -175,6 +175,11 @@ class HubTests(unittest.TestCase):
     def test_success_with_login_words_stays_done(self):
         task, msgs = wait_terminal(self.hub, self.task("login_words_success"))
         self.assertEqual((task["status"], msgs[0]["status"]), ("done", "done"))
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if next(a for a in self.hub.snapshot()["agents"] if a["name"] == "fake_a")["status"] != "busy":
+                break
+            time.sleep(0.05)
         self.assertEqual(next(a for a in self.hub.snapshot()["agents"] if a["name"] == "fake_a")["status"], "available")
 
     def test_result_is_committed_after_stop_requested(self):
