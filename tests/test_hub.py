@@ -48,6 +48,40 @@ def wait_status(hub, task_id, wanted, timeout=15):
     raise AssertionError(f"Task did not reach {wanted}")
 
 
+class InboxPartialWriteTests(unittest.TestCase):
+    """Scheduler disabled so _process_inbox runs only from the test thread."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        adapters = {n: Adapter(n, [sys.executable, FAKE], timeout=4) for n in ("fake_a", "fake_b")}
+        self.hub = Hub(Path(self.tmp.name), adapters, start_scheduler=False)
+
+    def tearDown(self):
+        self.hub.close()
+        self.tmp.cleanup()
+
+    def test_partially_written_inbox_file_is_retried_not_rejected(self):
+        root = Path(self.tmp.name) / "inbox"
+        inbox = root / "partial.json"
+        inbox.write_text('{"type": "task", "title": "par')
+        self.hub._process_inbox()
+        self.assertTrue(inbox.exists())
+        self.assertFalse(list((root / "rejected").glob("*partial.json")))
+        inbox.write_text(json.dumps({"type": "task", "title": "partial", "goal": "MODE=ok", "agents": ["fake_a"]}))
+        self.hub._process_inbox()
+        self.assertFalse(inbox.exists())
+        self.assertTrue(list((root / "processed").glob("*partial.json")))
+
+    def test_stale_invalid_inbox_file_is_still_rejected(self):
+        root = Path(self.tmp.name) / "inbox"
+        inbox = root / "broken.json"
+        inbox.write_text("{not json")
+        old = time.time() - 60
+        os.utime(inbox, (old, old))
+        self.hub._process_inbox()
+        self.assertFalse(inbox.exists())
+        self.assertTrue(list((root / "rejected").glob("*broken.json")))
+
 class HubTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -246,7 +280,9 @@ class HubTests(unittest.TestCase):
 
     def test_inbox_and_cancel(self):
         inbox = Path(self.tmp.name) / "inbox" / "new.json"
-        inbox.write_text(json.dumps({"type": "task", "title": "inbox", "goal": "MODE=ok", "agents": ["fake_a"]}))
+        staging = inbox.with_suffix(".writing")
+        staging.write_text(json.dumps({"type": "task", "title": "inbox", "goal": "MODE=ok", "agents": ["fake_a"]}))
+        staging.replace(inbox)
         end = time.monotonic() + 15
         while time.monotonic() < end and not list((Path(self.tmp.name) / "inbox" / "processed").glob("*")): time.sleep(.05)
         self.assertTrue(list((Path(self.tmp.name) / "inbox" / "processed").glob("*")))

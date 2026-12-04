@@ -45,6 +45,7 @@ def resource_root() -> Path:
 
 ROOT = resource_root()
 INSTANCE_LOCK_ACQUIRE_TIMEOUT = 5.0
+INBOX_PARTIAL_GRACE_SECONDS = 5.0
 INSTANCE_LOCK_ACQUIRE_INTERVAL = 0.05
 
 
@@ -5182,6 +5183,14 @@ class Hub:
                 else: raise ValueError("Unknown inbox type")
                 path.replace(self.root / "inbox" / "processed" / (uuid.uuid4().hex + "-" + path.name))
             except Exception as exc:
+                if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+                    # A writer may still be mid-write (non-atomic write_text): give a fresh
+                    # file a short grace period and retry on the next tick instead of rejecting.
+                    try:
+                        if time.time() - path.stat().st_mtime < INBOX_PARTIAL_GRACE_SECONDS:
+                            continue
+                    except OSError:
+                        continue
                 logging.warning("Rejected inbox file %s: %s", path.name, type(exc).__name__)
                 path.replace(self.root / "inbox" / "rejected" / (uuid.uuid4().hex + "-" + path.name))
 
