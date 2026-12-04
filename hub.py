@@ -44,6 +44,8 @@ def resource_root() -> Path:
 
 
 ROOT = resource_root()
+INSTANCE_LOCK_ACQUIRE_TIMEOUT = 5.0
+INSTANCE_LOCK_ACQUIRE_INTERVAL = 0.05
 
 
 def default_runtime_root(
@@ -6165,7 +6167,13 @@ def main(argv: list[str] | None = None):
     held_lock_fd: int | None = args.instance_lock_fd if args.instance_lock_fd >= 0 else None
     try:
         if held_lock_fd is None and args.instance_lock_file is not None:
-            held_lock_fd = _acquire_os_file_lock(Path(args.instance_lock_file))
+            lock_path = Path(args.instance_lock_file)
+            deadline = time.monotonic() + INSTANCE_LOCK_ACQUIRE_TIMEOUT
+            while True:
+                held_lock_fd = _acquire_os_file_lock(lock_path)
+                if held_lock_fd is not None or time.monotonic() >= deadline:
+                    break
+                time.sleep(min(INSTANCE_LOCK_ACQUIRE_INTERVAL, max(0.0, deadline - time.monotonic())))
             if held_lock_fd is None:
                 parser.error(f"Another Agent Team Hub server already holds lock {args.instance_lock_file}")
         hub = Hub(runtime_root, adapters=adapters)

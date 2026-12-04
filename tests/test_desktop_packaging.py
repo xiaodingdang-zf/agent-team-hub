@@ -1366,6 +1366,113 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             if re_fd is not None:
                 os.close(re_fd)
 
+    def test_instance_lock_file_retries_and_succeeds_after_brief_contention(self):
+        import subprocess as sp
+        import time
+
+        data_dir = self.base / "lock_retry_ok_data"
+        cfg_dir = self.base / "lock_retry_ok_cfg"
+        data_dir.mkdir()
+        cfg_dir.mkdir()
+        lock_file = data_dir / ".hub-server.lock"
+        ready_file = self.base / "lock_retry_ok_ready.json"
+        hub_py = str(Path(__file__).resolve().parents[1] / "hub.py")
+        env = {**os.environ, "HUB_TEST_MODE": "1", "AGENT_HUB_CONFIG": str(cfg_dir)}
+
+        fd = hub_mod._acquire_os_file_lock(lock_file)
+        self.assertIsNotNone(fd)
+        fd_box = [fd]
+        fd_lock = threading.Lock()
+
+        def _release_later():
+            time.sleep(0.4)
+            with fd_lock:
+                if fd_box[0] is not None:
+                    os.close(fd_box[0])
+                    fd_box[0] = None
+
+        rel_thread = threading.Thread(target=_release_later, daemon=True)
+        rel_thread.start()
+        proc = sp.Popen(
+            [
+                sys.executable,
+                hub_py,
+                "--host", "127.0.0.1",
+                "--port", "0",
+                "--root", str(data_dir),
+                "--ready-file", str(ready_file),
+                "--instance-lock-file", str(lock_file),
+                "--fake-agents",
+            ],
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            info = desktop_launcher.wait_for_ready_file(ready_file, proc, timeout=10.0)
+            self.assertTrue(info["url"].startswith("http://127.0.0.1:"))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            rel_thread.join(timeout=3)
+            with fd_lock:
+                if fd_box[0] is not None:
+                    os.close(fd_box[0])
+                    fd_box[0] = None
+
+    def test_instance_lock_file_times_out_when_lock_held_continuously(self):
+        import subprocess as sp
+        import time
+
+        data_dir = self.base / "lock_retry_timeout_data"
+        cfg_dir = self.base / "lock_retry_timeout_cfg"
+        data_dir.mkdir()
+        cfg_dir.mkdir()
+        lock_file = data_dir / ".hub-server.lock"
+        ready_file = self.base / "lock_retry_timeout_ready.json"
+        hub_py = str(Path(__file__).resolve().parents[1] / "hub.py")
+        env = {**os.environ, "HUB_TEST_MODE": "1", "AGENT_HUB_CONFIG": str(cfg_dir)}
+
+        fd = hub_mod._acquire_os_file_lock(lock_file)
+        self.assertIsNotNone(fd)
+        try:
+            t0 = time.monotonic()
+            res = sp.run(
+                [
+                    sys.executable,
+                    hub_py,
+                    "--host", "127.0.0.1",
+                    "--port", "0",
+                    "--root", str(data_dir),
+                    "--ready-file", str(ready_file),
+                    "--instance-lock-file", str(lock_file),
+                    "--fake-agents",
+                ],
+                stdin=sp.DEVNULL,
+                stdout=sp.PIPE,
+                stderr=sp.PIPE,
+                text=True,
+                timeout=10,
+                env=env,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertNotEqual(res.returncode, 0)
+            self.assertGreaterEqual(elapsed, 4.5)
+            self.assertIn("Another Agent Team Hub server already holds lock", res.stderr)
+            self.assertFalse(ready_file.exists())
+        finally:
+            os.close(fd)
+
 
 if __name__ == "__main__":
     unittest.main()
