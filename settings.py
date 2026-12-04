@@ -14,7 +14,6 @@ import secrets
 import shlex
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -81,8 +80,6 @@ def _is_windows() -> bool:
 
 _WINDOWS_SYSTEM_SID = "S-1-5-18"
 _WINDOWS_ADMINS_SID = "S-1-5-32-544"
-_WINDOWS_ACL_CACHE_LOCK = threading.Lock()
-_WINDOWS_ACL_PRIVATE_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
 @functools.lru_cache(maxsize=1)
@@ -107,57 +104,95 @@ def _windows_current_user_sid() -> str:
     raise RuntimeError("Could not parse current user SID from whoami output")
 
 
+def _windows_allow_ace_sids(path: Path) -> list[str] | None:
+    """Return the SID strings of every allow-type ACE in `path`'s DACL, read via the Win32 API.
+
+    Returns None when the DACL cannot be read or contains an ACE type we do not
+    understand (callers must fail closed). A NULL DACL grants Everyone full access,
+    so it is reported as ["S-1-1-0"].
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except (OSError, AttributeError, ImportError):
+        return None
+    get_named = advapi32.GetNamedSecurityInfoW
+    get_named.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_named.restype = wintypes.DWORD
+    get_ace = advapi32.GetAce
+    get_ace.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    get_ace.restype = wintypes.BOOL
+    sid_to_str = advapi32.ConvertSidToStringSidW
+    sid_to_str.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    sid_to_str.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    se_file_object = 1
+    dacl_security_information = 0x4
+    p_dacl = ctypes.c_void_p()
+    p_sd = ctypes.c_void_p()
+    rc = get_named(
+        str(path), se_file_object, dacl_security_information,
+        None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd),
+    )
+    if rc != 0:
+        return None
+    try:
+        if not p_dacl.value:
+            return ["S-1-1-0"]
+        # ACL header: AclRevision(u8) Sbz1(u8) AclSize(u16) AceCount(u16) Sbz2(u16)
+        ace_count = ctypes.c_uint16.from_address(p_dacl.value + 4).value
+        sids: list[str] = []
+        for i in range(ace_count):
+            p_ace = ctypes.c_void_p()
+            if not get_ace(p_dacl, i, ctypes.byref(p_ace)) or not p_ace.value:
+                return None
+            ace_type = ctypes.c_ubyte.from_address(p_ace.value).value
+            if ace_type in (0x1, 0x6, 0xA, 0xD):  # deny ACE variants never grant access
+                continue
+            if ace_type not in (0x0, 0x9):  # ACCESS_ALLOWED_ACE / ACCESS_ALLOWED_CALLBACK_ACE
+                return None
+            # ACE_HEADER(4 bytes) + ACCESS_MASK(4 bytes), then the SID
+            str_sid = wintypes.LPWSTR()
+            if not sid_to_str(ctypes.c_void_p(p_ace.value + 8), ctypes.byref(str_sid)):
+                return None
+            try:
+                sids.append(str_sid.value or "")
+            finally:
+                local_free(ctypes.cast(str_sid, ctypes.c_void_p))
+        return sids
+    finally:
+        if p_sd.value:
+            local_free(p_sd)
+
+
 def _windows_acl_is_private(path: Path) -> bool | None:
     """Return True if all Allow ACEs on `path` belong to current user, SYSTEM, or Administrators.
     Returns False if any other SID has an Allow ACE (or no Allow ACEs exist),
-    or None if PowerShell/whoami verification could not execute.
+    or None if the current user SID or the DACL could not be determined.
+    Not cached: an ACL-only change does not alter mtime/size, and the Win32 read is cheap.
     """
-    try:
-        st = path.stat()
-        cache_key: tuple[str, int, int] | None = (str(path.resolve()), st.st_mtime_ns, st.st_size)
-    except OSError:
-        cache_key = None
-    if cache_key is not None:
-        with _WINDOWS_ACL_CACHE_LOCK:
-            if _WINDOWS_ACL_PRIVATE_CACHE.get(cache_key):
-                return True
     try:
         current_sid = _windows_current_user_sid()
     except (OSError, subprocess.SubprocessError, RuntimeError):
         return None
-    ps_script = (
-        "$ErrorActionPreference = 'Stop'\n"
-        "$acl = Get-Acl -LiteralPath $env:ATH_ACL_PATH\n"
-        "foreach ($ace in $acl.Access) {\n"
-        "  if ($ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {\n"
-        "    $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value\n"
-        "  }\n"
-        "}"
-    )
-    try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-            env={**os.environ, "ATH_ACL_PATH": str(path)},
-        )
-    except (OSError, subprocess.SubprocessError):
+    sids = _windows_allow_ace_sids(path)
+    if sids is None:
         return None
-    if res.returncode != 0:
-        return None
-    sids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
     if not sids:
         return False
     allowed = {current_sid, _WINDOWS_SYSTEM_SID, _WINDOWS_ADMINS_SID}
-    is_private = all(sid in allowed for sid in sids)
-    if is_private and cache_key is not None:
-        with _WINDOWS_ACL_CACHE_LOCK:
-            if len(_WINDOWS_ACL_PRIVATE_CACHE) >= 256:
-                _WINDOWS_ACL_PRIVATE_CACHE.clear()
-            _WINDOWS_ACL_PRIVATE_CACHE[cache_key] = True
-    return is_private
+    return all(sid in allowed for sid in sids)
 
 
 def _windows_harden_acl(path: Path) -> bool:

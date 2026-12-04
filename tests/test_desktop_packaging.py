@@ -1485,41 +1485,44 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         user_sid = "S-1-5-21-100-200-300-1001"
         whoami_csv = f'"DESKTOP\\\\tester","{user_sid}"\n'
 
-        def _run_private(cmd, **kwargs):
-            if cmd[0] == "whoami":
-                return sp.CompletedProcess(cmd, 0, whoami_csv, "")
-            self.assertEqual(kwargs.get("env", {}).get("ATH_ACL_PATH"), str(kfile))
-            return sp.CompletedProcess(cmd, 0, f"{user_sid}\nS-1-5-18\nS-1-5-32-544\n", "")
+        def _run_whoami(cmd, **kwargs):
+            self.assertEqual(cmd[0], "whoami")
+            return sp.CompletedProcess(cmd, 0, whoami_csv, "")
 
-        with mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_private):
+        with (
+            mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_whoami),
+            mock.patch.object(settings_mod, "_windows_allow_ace_sids", return_value=[user_sid, "S-1-5-18", "S-1-5-32-544"]) as ace_mock,
+        ):
             settings_mod._windows_current_user_sid.cache_clear()
-            settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
             self.assertTrue(settings_mod._windows_acl_is_private(kfile))
+            ace_mock.assert_called_once_with(kfile)
 
-        for bad_sid in ("S-1-1-0", "S-1-5-32-545"):
-            def _run_open(cmd, _bad=bad_sid, **kwargs):
-                if cmd[0] == "whoami":
-                    return sp.CompletedProcess(cmd, 0, whoami_csv, "")
-                return sp.CompletedProcess(cmd, 0, f"{user_sid}\n{_bad}\n", "")
-
-            with mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_open):
+        for bad_sids in (["S-1-1-0"], [user_sid, "S-1-5-32-545"], []):
+            with (
+                mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_whoami),
+                mock.patch.object(settings_mod, "_windows_allow_ace_sids", return_value=bad_sids),
+            ):
                 settings_mod._windows_current_user_sid.cache_clear()
-                settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
                 self.assertFalse(settings_mod._windows_acl_is_private(kfile))
 
         with (
-            mock.patch.object(settings_mod, "_is_windows", return_value=True),
-            mock.patch.object(settings_mod.subprocess, "run", side_effect=OSError("no powershell")),
+            mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_whoami),
+            mock.patch.object(settings_mod, "_windows_allow_ace_sids", return_value=None),
         ):
             settings_mod._windows_current_user_sid.cache_clear()
-            settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+            self.assertIsNone(settings_mod._windows_acl_is_private(kfile))
+
+        with (
+            mock.patch.object(settings_mod, "_is_windows", return_value=True),
+            mock.patch.object(settings_mod.subprocess, "run", side_effect=OSError("no whoami")),
+        ):
+            settings_mod._windows_current_user_sid.cache_clear()
             self.assertIsNone(settings_mod._windows_acl_is_private(kfile))
             ok, reason = settings_mod.check_local_secret_file(kfile)
             self.assertFalse(ok)
             self.assertEqual(reason, "windows_acl_unverified")
 
         settings_mod._windows_current_user_sid.cache_clear()
-        settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
 
         target_secret = self.base / "fail_closed_secret.env"
         with (
@@ -1531,41 +1534,26 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             self.assertFalse(target_secret.exists())
             self.assertFalse(target_secret.with_suffix(".env.tmp").exists())
 
-    def test_windows_acl_cache_hits_and_invalidates_on_file_change(self):
-        import subprocess as sp
-
-        cfile = self.base / "cached_acl_key.env"
+    def test_windows_acl_check_is_not_cached_across_acl_only_changes(self):
+        cfile = self.base / "acl_only_change_key.env"
         cfile.write_text("API_KEY=v1\n", encoding="utf-8")
         user_sid = "S-1-5-21-100-200-300-1002"
-        whoami_csv = f'"DESKTOP\\\\tester","{user_sid}"\n'
-        counts = {"whoami": 0, "powershell": 0}
-
-        def _run_count(cmd, **kwargs):
-            if cmd[0] == "whoami":
-                counts["whoami"] += 1
-                return sp.CompletedProcess(cmd, 0, whoami_csv, "")
-            counts["powershell"] += 1
-            return sp.CompletedProcess(cmd, 0, f"{user_sid}\nS-1-5-18\n", "")
-
-        settings_mod._windows_current_user_sid.cache_clear()
-        settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
-        try:
-            with (
-                mock.patch.object(settings_mod, "_is_windows", return_value=True),
-                mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_count),
-            ):
-                self.assertEqual(settings_mod.check_local_secret_file(cfile), (True, "ok"))
-                self.assertEqual(settings_mod.check_local_secret_file(cfile), (True, "ok"))
-                self.assertEqual(counts["powershell"], 1)
-                self.assertEqual(counts["whoami"], 1)
-
-                cfile.write_text("API_KEY=v2_updated_content\n", encoding="utf-8")
-                self.assertEqual(settings_mod.check_local_secret_file(cfile), (True, "ok"))
-                self.assertEqual(counts["powershell"], 2)
-                self.assertEqual(counts["whoami"], 1)
-        finally:
-            settings_mod._windows_current_user_sid.cache_clear()
-            settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+        st_before = cfile.stat()
+        with (
+            mock.patch.object(settings_mod, "_is_windows", return_value=True),
+            mock.patch.object(settings_mod, "_windows_current_user_sid", return_value=user_sid),
+            mock.patch.object(settings_mod, "_windows_harden_acl", return_value=False),
+            mock.patch.object(
+                settings_mod,
+                "_windows_allow_ace_sids",
+                side_effect=[[user_sid, "S-1-5-18"], [user_sid, "S-1-5-32-545"]],
+            ) as ace_mock,
+        ):
+            self.assertEqual(settings_mod.check_local_secret_file(cfile), (True, "ok"))
+            # ACL widened without touching content: mtime/size unchanged, must still be detected.
+            self.assertEqual((cfile.stat().st_mtime_ns, cfile.stat().st_size), (st_before.st_mtime_ns, st_before.st_size))
+            self.assertEqual(settings_mod.check_local_secret_file(cfile), (False, "windows_acl_open"))
+            self.assertEqual(ace_mock.call_count, 2)
 
     @unittest.skipUnless(os.name == "nt", "Windows-only real ACL test")
     def test_windows_real_acl_hardening_and_recheck(self):
@@ -1695,8 +1683,8 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         wd.mkdir()
         ad = Adapter("fake_a", [sys.executable, FAKE], timeout=10)
         res = ad.run("MODE=spawn_exit", wd)
-        self.assertEqual(res.status, "done", res.error)
-        self.assertIn("parent finished", res.text)
+        self.assertEqual(res.status, "done", res.stderr_tail)
+        self.assertIn("parent finished", res.output)
         gpid = int((wd / "child.pid").read_text(encoding="utf-8").strip())
         time.sleep(0.2)
         self.assertFalse(desktop_launcher._pid_alive(gpid), f"Grandchild {gpid} should be terminated by Job Object")
