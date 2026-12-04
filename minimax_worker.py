@@ -361,7 +361,76 @@ def run_payg(cfg: dict, prompt: str) -> int:
     return 0
 
 
+def _extract_model_ids(payload) -> list[str]:
+    items = payload
+    if isinstance(payload, dict):
+        for k in ("data", "models", "result", "items"):
+            val = payload.get(k)
+            if isinstance(val, list):
+                items = val
+                break
+            if isinstance(val, dict) and isinstance(val.get("models"), list):
+                items = val["models"]
+                break
+    if not isinstance(items, list):
+        return []
+    found: set[str] = set()
+    for m in items:
+        mid = ""
+        if isinstance(m, str):
+            mid = m.strip()
+        elif isinstance(m, dict):
+            mid = str(m.get("id") or m.get("slug") or m.get("model") or m.get("name") or "").strip()
+        if mid and not mid.startswith("-") and " " not in mid:
+            found.add(mid)
+    return sorted(found)
+
+
+def list_models(cfg: dict) -> int:
+    key = cfg["MINIMAX_API_KEY"]
+    bases = [cfg["MINIMAX_BASE_URL"].rstrip("/")] if cfg.get("MINIMAX_BASE_URL") else list(PLAN_BASE_URLS)
+    candidates: list[str] = []
+    for base in bases:
+        b = base.rstrip("/")
+        ep = b + "/v1/models" if not b.endswith("/v1") else b + "/models"
+        if ep not in candidates:
+            candidates.append(ep)
+        if b.endswith("/anthropic"):
+            alt = b[:-len("/anthropic")] + "/v1/models"
+            if alt not in candidates:
+                candidates.append(alt)
+    for target in candidates:
+        hdrs = {"Authorization": "Bearer " + key, "Accept": "application/json"}
+        if "/anthropic" in target:
+            hdrs["anthropic-version"] = "2023-06-01"
+        try:
+            req = urllib.request.Request(target, headers=hdrs, method="GET")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                continue
+            ids = _extract_model_ids(json.loads(raw))
+            if ids:
+                print("\n".join(redact(i, key) for i in ids[:200]))
+                return 0
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 405):
+                continue
+            if exc.code in (401, 403):
+                return fail(10, "Check minimax.env")
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError):
+            continue
+    return fail(12, "MiniMax /models endpoint unavailable")
+
+
 def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--list-models":
+        try:
+            cfg = read_config(Path(sys.argv[2]))
+        except (OSError, UnicodeError, ValueError):
+            return fail(10, "Check minimax.env")
+        return list_models(cfg)
     if len(sys.argv) < 3:
         return fail(12, "MiniMax worker argument error")
     try:

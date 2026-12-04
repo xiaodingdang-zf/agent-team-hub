@@ -589,12 +589,18 @@ class Hub:
                     )
                     self.db.execute("UPDATE agents SET status=?,detail=?,reason=? WHERE name=?", (ist, idet, ireason, name))
         self._heartbeat()
+        self._catalog_cache_path = self.root / "model_catalog_cache.json"
+        import providers as providers_mod
+        providers_mod.configure_catalog_cache(self._catalog_cache_path)
         self.thread = None
         if start_scheduler:
             self.thread = threading.Thread(target=self._loop, name="scheduler", daemon=True)
             self.thread.start()
             gem_ad = self.adapters.get("gemini")
-            if gem_ad and gem_ad.command and Path(gem_ad.command[0]).name.lower() == "agy" and Path(gem_ad.command[0]).is_file():
+            if (
+                (gem_ad and gem_ad.command and Path(gem_ad.command[0]).name.lower() == "agy" and Path(gem_ad.command[0]).is_file())
+                or self._is_prod
+            ):
                 threading.Thread(target=self._warm_cli_models, daemon=True).start()
             if self._is_prod and self.settings.get("remote_enabled"):
                 try:
@@ -611,9 +617,16 @@ class Hub:
 
     def _warm_cli_models(self):
         try:
+            changed = False
             gem_ad = self.adapters.get("gemini")
-            if gem_ad and gem_ad.command:
+            if gem_ad and gem_ad.command and Path(gem_ad.command[0]).name.lower() == "agy" and Path(gem_ad.command[0]).is_file():
                 adapters_mod.refresh_cli_models(gem_ad.command[0], "agy")
+                changed = True
+            if self._is_prod and os.environ.get("HUB_TEST_MODE") != "1":
+                import providers as providers_mod
+                if providers_mod.refresh_public_catalog(self._catalog_cache_path, force=False):
+                    changed = True
+            if changed:
                 self._emit_event("refresh", {})
         except Exception:
             pass
@@ -2321,12 +2334,43 @@ class Hub:
             adapters_mod._DISCOVERED_MODELS[f"api:{name}"] = [{"id": i, "label": i} for i in ids[:150]]
         return {"models": ids}
 
+    def _list_builtin_minimax_models(self) -> list[str]:
+        ad = self.adapters.get("minimax")
+        kf = getattr(ad, "key_file", None) if ad is not None else None
+        if kf is None or not Path(kf).is_file():
+            return []
+        worker = settings_mod.worker_command("minimax", "--list-models", str(kf))
+        env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_TOKEN"))}
+        try:
+            p = subprocess.run(worker, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if p.returncode != 0:
+            return []
+        ids = [m.strip() for m in (p.stdout or "").splitlines() if m.strip()][:200]
+        if ids:
+            adapters_mod._DISCOVERED_MODELS["api:minimax"] = [{"id": i, "label": i} for i in ids[:150]]
+        return ids
+
     def discover_agent_models(self, name: str) -> dict:
         if name not in self.adapters:
             raise ValueError(f"未知的 AI 成员：{name}")
+        import providers as providers_mod
         spec = self.custom.get(name)
         note = ""
+        if name == "minimax" and not spec:
+            fetched = self._list_builtin_minimax_models()
+            if fetched:
+                with self.lock:
+                    for mid in reversed(fetched[:30]):
+                        self._remember_models({name: mid})
+            providers_mod.refresh_public_catalog(self._catalog_cache_path, force=True)
+            saved = list((self.settings.get("saved_models") or {}).get(name) or [])
+            info = adapters_mod.discover_agent_models(name, self.adapters.get(name), spec, saved_ids=saved, live_refresh=False)
+            self._emit_event("refresh", {})
+            return {"agent": name, "count": len(info.get("models") or []), "note": note, **info}
         if spec and spec.get("type") == "openai":
+            fetched: list[str] = []
             try:
                 res = self.list_models({
                     "name": name,
@@ -2341,14 +2385,19 @@ class Hub:
             except ValueError as exc:
                 # Graceful fallback for subscription Coding Plans that block /models (HTTP 404/405)
                 note = str(exc)
+            if not fetched:
+                providers_mod.refresh_public_catalog(self._catalog_cache_path, force=True)
+                if providers_mod.catalog_models_for(name, spec):
+                    note = "已从公共模型目录同步最新模型列表"
             saved = list((self.settings.get("saved_models") or {}).get(name) or [])
             info = adapters_mod.discover_agent_models(name, self.adapters.get(name), spec, saved_ids=saved, live_refresh=False)
             self._emit_event("refresh", {})
             return {"agent": name, "count": len(info.get("models") or []), "note": note, **info}
+        providers_mod.refresh_public_catalog(self._catalog_cache_path, force=True)
         saved = list((self.settings.get("saved_models") or {}).get(name) or [])
         info = adapters_mod.discover_agent_models(name, self.adapters.get(name), spec, saved_ids=saved, live_refresh=True)
         self._emit_event("refresh", {})
-        return {"agent": name, "count": len(info.get("models") or []), **info}
+        return {"agent": name, "count": len(info.get("models") or []), "note": note, **info}
 
     def delete_custom_agent(self, name: str) -> dict:
         with self.lock:

@@ -332,6 +332,11 @@ def list_models(opts, key, url) -> int:
         alt_ep = endpoint(alt_base, opts["protocol"], "models")
         if alt_ep not in candidates:
             candidates.append(alt_ep)
+    # Anthropic-compatible gateways (e.g. .../anthropic) often expose /models on sibling /v1/models
+    if url.rstrip("/").endswith("/anthropic"):
+        alt_openai_ep = url.rstrip("/")[:-len("/anthropic")] + "/v1/models"
+        if alt_openai_ep not in candidates:
+            candidates.append(alt_openai_ep)
     hdrs = headers(key, opts["protocol"], opts["auth"])
     last_404 = False
     for target in candidates:

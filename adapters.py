@@ -880,6 +880,7 @@ _CURATED_CLI_MODELS: dict[str, list[tuple[str, str]]] = {
         ("claude-haiku-4-5", "claude-haiku-4-5"),
     ],
     "minimax": [
+        ("MiniMax-M4", "MiniMax-M4（最新旗舰多模态/推理）"),
         ("MiniMax-M3", "MiniMax-M3（旗舰看图/推理）"),
         ("MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash（高速看图）"),
         ("MiniMax-M3.1-Flash-Preview", "MiniMax-M3.1-Flash-Preview"),
@@ -991,15 +992,36 @@ def discover_agent_models(agent_name: str, adapter: Adapter | None, custom_spec:
         raw_items.extend(local_codex)
         if not local_codex:
             raw_items.extend({"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["codex"])
+        try:
+            import providers as _prov_mod
+            raw_items.extend(_prov_mod.catalog_models_for("codex", custom_spec))
+        except Exception:
+            pass
     elif agent_name == "gemini" or exe_name == "agy":
         if live_refresh and adapter and adapter.command:
             refresh_cli_models(adapter.command[0], "agy")
         cached = _DISCOVERED_MODELS.get("agy") or []
         raw_items.extend(cached if cached else [{"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["gemini"]])
+        try:
+            import providers as _prov_mod
+            raw_items.extend(_prov_mod.catalog_models_for("gemini", custom_spec))
+        except Exception:
+            pass
     elif agent_name == "claude" or exe_name == "claude":
         raw_items.extend({"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["claude"])
+        try:
+            import providers as _prov_mod
+            raw_items.extend(_prov_mod.catalog_models_for("claude", custom_spec))
+        except Exception:
+            pass
     elif agent_name == "minimax":
         native_default = "MiniMax-M3"
+        raw_items.extend(_DISCOVERED_MODELS.get("api:minimax") or [])
+        try:
+            import providers as _prov_mod
+            raw_items.extend(_prov_mod.catalog_models_for("minimax", custom_spec))
+        except Exception:
+            pass
         raw_items.extend({"id": k, "label": v} for k, v in _CURATED_CLI_MODELS["minimax"])
     elif custom_spec and custom_spec.get("type") == "openai":
         native_default = str(custom_spec.get("model") or "").strip()
@@ -1010,6 +1032,7 @@ def discover_agent_models(agent_name: str, adapter: Adapter | None, custom_spec:
         prov_id = str(custom_spec.get("provider") or agent_name).strip()
         try:
             import providers as _prov_mod
+            raw_items.extend(_prov_mod.catalog_models_for(agent_name, custom_spec))
             for p in _prov_mod.PROVIDERS:
                 if p.get("id") == prov_id or p.get("name") == agent_name or (p.get("base_url") and p["base_url"] == custom_spec.get("base_url")):
                     for pm in p.get("models") or ():
@@ -1023,16 +1046,17 @@ def discover_agent_models(agent_name: str, adapter: Adapter | None, custom_spec:
             raw_items.extend(_DISCOVERED_MODELS.get(f"cli:{agent_name}") or [])
         for k, v in _CURATED_CLI_MODELS.get(exe_name, []):
             raw_items.append({"id": k, "label": v})
-        if custom_spec:
-            prov_id = str(custom_spec.get("provider") or "").strip()
-            try:
-                import providers as _prov_mod
+        try:
+            import providers as _prov_mod
+            raw_items.extend(_prov_mod.catalog_models_for(agent_name, custom_spec))
+            if custom_spec:
+                prov_id = str(custom_spec.get("provider") or "").strip()
                 for p in _prov_mod.PROVIDERS:
                     if p.get("id") == prov_id:
                         for pm in p.get("models") or ():
                             raw_items.append({"id": str(pm), "label": str(pm)})
-            except Exception:
-                pass
+        except Exception:
+            pass
 
     # Merge user-saved / previously used model IDs at the front or deduplicated
     out: list[dict[str, str]] = []

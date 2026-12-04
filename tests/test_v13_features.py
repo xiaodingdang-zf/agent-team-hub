@@ -1078,6 +1078,144 @@ class V13FeaturesTests(unittest.TestCase):
             server.server_close()
             hub.close()
 
+    def test_public_catalog_sync_minimax_list_models_and_anthropic_fallback(self):
+        import http.server
+        import subprocess
+        import adapters as adapters_mod
+        import providers as providers_mod
+
+        # 1. Pure parser: sorts newest first, filters deprecated when active exist, drops invalid IDs
+        sample_catalog = {
+            "minimax-cn-coding-plan": {
+                "models": {
+                    "MiniMax-M2": {"id": "MiniMax-M2", "name": "MiniMax-M2", "release_date": "2025-10-01", "status": "deprecated"},
+                    "MiniMax-M4": {"id": "MiniMax-M4", "name": "MiniMax-M4", "release_date": "2026-11-20"},
+                    "MiniMax-M5-Test": {"id": "MiniMax-M5-Test", "name": "MiniMax-M5-Test", "release_date": "2026-12-01"},
+                    "bad model": {"id": "bad model", "name": "bad"},
+                }
+            },
+            "zhipuai-coding-plan": {
+                "models": {
+                    "glm-6-test": {"id": "glm-6-test", "name": "GLM-6 Test", "release_date": "2026-12-02"},
+                }
+            },
+        }
+        parsed = providers_mod.parse_models_dev_catalog(sample_catalog)
+        self.assertEqual([m["id"] for m in parsed["minimax-cn-coding-plan"]], ["MiniMax-M5-Test", "MiniMax-M4"])
+        self.assertEqual([m["id"] for m in parsed["zhipuai-coding-plan"]], ["glm-6-test"])
+
+        # 2. Local loopback HTTP server for catalog + MiniMax /models + Anthropic->OpenAI /models fallback
+        req_counts = {"catalog": 0, "anthropic_models": 0, "openai_models": 0}
+        secret_key = "sk-test-minimax-secret-987654321"
+
+        class _MockModelHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/catalog.json":
+                    req_counts["catalog"] += 1
+                    body = json.dumps(sample_catalog).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/anthropic/v1/models":
+                    req_counts["anthropic_models"] += 1
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.path == "/v1/models":
+                    req_counts["openai_models"] += 1
+                    if self.headers.get("Authorization") != f"Bearer {secret_key}":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    body = json.dumps({"data": [{"id": "MiniMax-M5-Live"}, {"id": "MiniMax-M4"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, fmt, *args):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockModelHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        old_mem = dict(providers_mod._CATALOG_MEMORY)
+        old_ts = providers_mod._CATALOG_FETCHED_AT
+        old_path = providers_mod._CATALOG_CACHE_PATH
+        try:
+            cache_file = self.root / "model_catalog_cache.json"
+            providers_mod._CATALOG_MEMORY.clear()
+            providers_mod._CATALOG_FETCHED_AT = 0.0
+            providers_mod._CATALOG_CACHE_PATH = None
+
+            cat = providers_mod.refresh_public_catalog(cache_file, force=False, url=f"http://127.0.0.1:{port}/catalog.json")
+            self.assertIn("minimax-cn-coding-plan", cat)
+            self.assertTrue(cache_file.is_file())
+            self.assertEqual(req_counts["catalog"], 1)
+
+            # Second call within TTL hits cache without another HTTP request
+            providers_mod.refresh_public_catalog(cache_file, force=False, url=f"http://127.0.0.1:{port}/catalog.json")
+            self.assertEqual(req_counts["catalog"], 1)
+
+            mm_models = [m["id"] for m in providers_mod.catalog_models_for("minimax")]
+            self.assertEqual(mm_models[:2], ["MiniMax-M5-Test", "MiniMax-M4"])
+            glm_models = [m["id"] for m in providers_mod.catalog_models_for("glm-plan", {"provider": "glm-plan"})]
+            self.assertEqual(glm_models, ["glm-6-test"])
+
+            # 3. minimax_worker --list-models falls back from /anthropic/v1/models (404) to /v1/models (200)
+            mm_env = self.root / "minimax.env"
+            mm_env.write_text(
+                f"MINIMAX_API_KEY={secret_key}\nMINIMAX_BASE_URL=http://127.0.0.1:{port}/anthropic\n",
+                encoding="utf-8",
+            )
+            if os.name != "nt":
+                os.chmod(mm_env, 0o600)
+            mm_worker = Path(__file__).resolve().parents[1] / "minimax_worker.py"
+            res_mm = subprocess.run(
+                [sys.executable, str(mm_worker), "--list-models", str(mm_env)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_mm.returncode, 0, res_mm.stderr)
+            self.assertIn("MiniMax-M5-Live", res_mm.stdout)
+            self.assertNotIn(secret_key, res_mm.stdout + res_mm.stderr)
+
+            # 4. openai_worker --list-models --protocol anthropic falls back to sibling /v1/models
+            oa_worker = Path(__file__).resolve().parents[1] / "openai_worker.py"
+            res_oa = subprocess.run(
+                [sys.executable, str(oa_worker), "--list-models", "--protocol", "anthropic", "--auth", "bearer", "-", f"http://127.0.0.1:{port}/anthropic"],
+                input=secret_key + "\n",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_oa.returncode, 0, res_oa.stderr)
+            self.assertIn("MiniMax-M5-Live", res_oa.stdout)
+            self.assertNotIn(secret_key, res_oa.stdout + res_oa.stderr)
+
+            # 5. discover_agent_models("minimax") merges live + catalog + curated without duplicates
+            disc = adapters_mod.discover_agent_models("minimax", None)
+            disc_ids = [m["id"] for m in disc["models"]]
+            self.assertIn("MiniMax-M5-Test", disc_ids)
+            self.assertIn("MiniMax-M4", disc_ids)
+            self.assertEqual(len(disc_ids), len(set(disc_ids)))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            providers_mod._CATALOG_MEMORY.clear()
+            providers_mod._CATALOG_MEMORY.update(old_mem)
+            providers_mod._CATALOG_FETCHED_AT = old_ts
+            providers_mod._CATALOG_CACHE_PATH = old_path
+
 
 if __name__ == "__main__":
     unittest.main()

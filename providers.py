@@ -12,6 +12,16 @@ Nothing in this file is secret.
 """
 from __future__ import annotations
 
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
 GROUPS = (
     ("intl", "国际 · 按量付费 API"),
     ("cn", "国内 · 按量付费 API"),
@@ -75,7 +85,7 @@ PROVIDERS = [
          models=("mimo-v2.6-pro", "mimo-v2.5-pro", "mimo-v2.5-omni", "mimo-v2-flash"), vision=True,
          key_url="https://platform.xiaomimimo.com", note="支持点「获取模型列表」拉取最新 MiMo 模型；若用订阅套餐请选下方「小米 MiMo Token Plan」。"),
     _api("minimax-api", "MiniMax（按量 API）", "cn", "https://api.minimaxi.com/v1",
-         models=("MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7"), vision=True,
+         models=("MiniMax-M4", "MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7"), vision=True,
          key_url="https://platform.minimaxi.com/user-center/basic-information/interface-key",
          note="海外账号把地址换成 https://api.minimax.io/v1"),
     _api("doubao", "豆包（火山方舟）", "cn", "https://ark.cn-beijing.volces.com/api/v3", vision=True,
@@ -106,7 +116,7 @@ PROVIDERS = [
          note=PLAN_NOTE + " 地址必须带 /api/coding，用普通 /api/v3 会按量扣费。"),
     _api("minimax-plan", "MiniMax Token Plan（订阅）", "plan", "https://api.minimaxi.com/anthropic",
          name="minimax-plan", protocol="anthropic", auth="bearer",
-         models=("MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash-Preview", "MiniMax-M2.7"), vision=True,
+         models=("MiniMax-M4", "MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash-Preview", "MiniMax-M2.7"), vision=True,
          key_url="https://platform.minimaxi.com/user-center/payment/token-plan",
          note="内置的 minimax 成员已经走这个套餐；想再加一个 MiniMax 成员时用这项。海外：https://api.minimax.io/anthropic"),
     # ---------------------------------------------------------------- subscription accounts via official CLI
@@ -162,5 +172,285 @@ PROVIDERS = [
 ]
 
 
+CATALOG_URL = "https://models.dev/api.json"
+CATALOG_TTL_SECONDS = 86400
+CATALOG_MAX_BYTES = 8 * 1024 * 1024
+_CATALOG_MODEL_RE = re.compile(r"^[\w.:/@+-]{1,120}$")
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_MEMORY: dict[str, list[dict[str, str]]] = {}
+_CATALOG_FETCHED_AT: float = 0.0
+_CATALOG_CACHE_PATH: Path | None = None
+
+CATALOG_PROVIDER_MAP: dict[str, tuple[str, ...]] = {
+    "minimax": ("minimax-cn-coding-plan", "minimax-coding-plan", "minimax-cn", "minimax"),
+    "minimax-plan": ("minimax-cn-coding-plan", "minimax-coding-plan", "minimax-cn", "minimax"),
+    "minimax-api": ("minimax-cn", "minimax"),
+    "claude": ("anthropic",),
+    "anthropic": ("anthropic",),
+    "claude-api": ("anthropic",),
+    "openai": ("openai",),
+    "codex": ("openai",),
+    "gemini": ("google",),
+    "gemini-api": ("google",),
+    "deepseek": ("deepseek",),
+    "glm": ("zhipuai",),
+    "glm-plan": ("zhipuai-coding-plan", "zhipuai"),
+    "kimi": ("moonshotai-cn", "moonshotai"),
+    "kimi-plan": ("kimi-code-plan-cn", "kimi-code-plan-global", "moonshotai-cn"),
+    "qwen": ("alibaba-cn", "alibaba"),
+    "bailian-plan": ("alibaba-coding-plan-cn", "alibaba-coding-plan", "alibaba-cn"),
+    "xiaomi-mimo": ("xiaomi",),
+    "mimo": ("xiaomi",),
+    "mimo-plan": ("xiaomi-token-plan-cn", "xiaomi"),
+    "doubao": ("volcengine",),
+    "ark-plan": ("volcengine-coding-plan", "volcengine"),
+    "xai": ("xai",),
+    "grok": ("xai",),
+    "grok-cli": ("xai",),
+    "mistral": ("mistral",),
+    "groq": ("groq",),
+    "perplexity": ("perplexity",),
+    "siliconflow": ("siliconflow-cn", "siliconflow"),
+    "stepfun": ("stepfun", "stepfun-ai"),
+    "hunyuan": ("tencent-token-plan", "tencent-coding-plan"),
+}
+
+_CATALOG_HOST_HINTS: tuple[tuple[str, str], ...] = (
+    ("minimaxi.com", "minimax"),
+    ("minimax.io", "minimax"),
+    ("minimax.cn", "minimax"),
+    ("anthropic.com", "anthropic"),
+    ("openai.com", "openai"),
+    ("generativelanguage.googleapis.com", "gemini-api"),
+    ("deepseek.com", "deepseek"),
+    ("bigmodel.cn", "glm"),
+    ("z.ai", "glm"),
+    ("moonshot.cn", "kimi"),
+    ("kimi.com", "kimi-plan"),
+    ("kimi.ai", "kimi-plan"),
+    ("dashscope.aliyuncs.com", "qwen"),
+    ("xiaomimimo.com", "xiaomi-mimo"),
+    ("volces.com", "doubao"),
+    ("x.ai", "xai"),
+    ("mistral.ai", "mistral"),
+    ("groq.com", "groq"),
+    ("perplexity.ai", "perplexity"),
+    ("siliconflow.cn", "siliconflow"),
+    ("stepfun.com", "stepfun"),
+)
+
+
+def parse_models_dev_catalog(raw_data: object) -> dict[str, list[dict[str, str]]]:
+    """Parse models.dev/api.json into {provider_key: [{id, label}, ...]} sorted newest-first."""
+    if not isinstance(raw_data, dict):
+        return {}
+    parsed: dict[str, list[dict[str, str]]] = {}
+    for pkey, pobj in raw_data.items():
+        if not isinstance(pkey, str) or not isinstance(pobj, dict):
+            continue
+        models_obj = pobj.get("models")
+        if not isinstance(models_obj, dict):
+            continue
+        active: list[tuple[str, str, str]] = []
+        deprecated: list[tuple[str, str, str]] = []
+        for mk, mv in models_obj.items():
+            if not isinstance(mv, dict):
+                continue
+            mid = str(mv.get("id") or mk or "").strip()
+            if not mid or mid.startswith("-") or not _CATALOG_MODEL_RE.fullmatch(mid):
+                continue
+            label = str(mv.get("name") or mid).strip() or mid
+            if len(label) > 80:
+                label = mid
+            rdate = str(mv.get("release_date") or "").strip()
+            status = str(mv.get("status") or "").strip().lower()
+            entry = (rdate, mid, label)
+            if status == "deprecated":
+                deprecated.append(entry)
+            else:
+                active.append(entry)
+        chosen = active if active else deprecated
+        chosen.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        seen: set[str] = set()
+        items: list[dict[str, str]] = []
+        for _, mid, label in chosen:
+            if mid not in seen:
+                seen.add(mid)
+                items.append({"id": mid, "label": label})
+            if len(items) >= 60:
+                break
+        if items:
+            parsed[pkey] = items
+    return parsed
+
+
+def load_catalog_cache(cache_path: Path | None) -> tuple[float, dict[str, list[dict[str, str]]]]:
+    if cache_path is None:
+        return 0.0, {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return 0.0, {}
+        fetched_at = float(raw.get("fetched_at") or 0.0)
+        provs = raw.get("providers")
+        if not isinstance(provs, dict):
+            return 0.0, {}
+        clean: dict[str, list[dict[str, str]]] = {}
+        for k, v in provs.items():
+            if isinstance(k, str) and isinstance(v, list):
+                items = [
+                    {"id": str(it["id"]).strip(), "label": str(it.get("label") or it["id"]).strip()}
+                    for it in v
+                    if isinstance(it, dict) and isinstance(it.get("id"), str) and _CATALOG_MODEL_RE.fullmatch(str(it["id"]).strip())
+                ]
+                if items:
+                    clean[k] = items[:60]
+        return fetched_at, clean
+    except (OSError, ValueError, TypeError):
+        return 0.0, {}
+
+
+def _save_catalog_cache(cache_path: Path, fetched_at: float, providers_map: dict[str, list[dict[str, str]]]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps({"fetched_at": fetched_at, "providers": providers_map}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+def configure_catalog_cache(cache_path: Path | None) -> None:
+    """Bind the on-disk cache path and preload any existing cached catalog without network I/O."""
+    global _CATALOG_CACHE_PATH, _CATALOG_FETCHED_AT, _CATALOG_MEMORY
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE_PATH = cache_path
+        if cache_path is not None and not _CATALOG_MEMORY:
+            ts, cached = load_catalog_cache(cache_path)
+            if cached:
+                _CATALOG_FETCHED_AT = ts
+                _CATALOG_MEMORY = cached
+
+
+def refresh_public_catalog(
+    cache_path: Path | None = None,
+    *,
+    force: bool = False,
+    url: str = CATALOG_URL,
+    timeout: float = 12.0,
+) -> dict[str, list[dict[str, str]]]:
+    """Fetch public read-only model catalog (no API keys sent) with 24h TTL local cache."""
+    global _CATALOG_FETCHED_AT, _CATALOG_MEMORY, _CATALOG_CACHE_PATH
+    with _CATALOG_LOCK:
+        target_cache = cache_path if cache_path is not None else _CATALOG_CACHE_PATH
+        if cache_path is not None:
+            _CATALOG_CACHE_PATH = cache_path
+        if not _CATALOG_MEMORY and target_cache is not None:
+            ts, cached = load_catalog_cache(target_cache)
+            if cached:
+                _CATALOG_FETCHED_AT = ts
+                _CATALOG_MEMORY = cached
+        now_ts = time.time()
+        if not force and _CATALOG_MEMORY and (now_ts - _CATALOG_FETCHED_AT) < CATALOG_TTL_SECONDS:
+            return dict(_CATALOG_MEMORY)
+        existing = dict(_CATALOG_MEMORY)
+
+    parsed_url = urlparse(url)
+    is_local = parsed_url.scheme == "http" and parsed_url.hostname in ("127.0.0.1", "localhost", "::1")
+    if parsed_url.scheme != "https" and not is_local:
+        return existing
+    if not is_local and (os.environ.get("HUB_TEST_MODE") == "1" or os.environ.get("AGENT_HUB_OFFLINE") == "1"):
+        return existing
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "agent-team-hub/1.0", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(CATALOG_MAX_BYTES + 1)
+        if len(raw_bytes) > CATALOG_MAX_BYTES:
+            return existing
+        parsed = parse_models_dev_catalog(json.loads(raw_bytes.decode("utf-8")))
+        if not parsed:
+            return existing
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        return existing
+
+    fetched_ts = time.time()
+    with _CATALOG_LOCK:
+        _CATALOG_MEMORY = parsed
+        _CATALOG_FETCHED_AT = fetched_ts
+        if target_cache is not None:
+            _save_catalog_cache(target_cache, fetched_ts, parsed)
+        return dict(_CATALOG_MEMORY)
+
+
+def catalog_models_for(
+    agent_name: str,
+    custom_spec: dict | None = None,
+    *,
+    cache_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Return cached public-catalog models matching an agent/provider (0 network I/O)."""
+    global _CATALOG_FETCHED_AT, _CATALOG_MEMORY
+    with _CATALOG_LOCK:
+        target_cache = cache_path if cache_path is not None else _CATALOG_CACHE_PATH
+        if not _CATALOG_MEMORY and target_cache is not None:
+            ts, cached = load_catalog_cache(target_cache)
+            if cached:
+                _CATALOG_FETCHED_AT = ts
+                _CATALOG_MEMORY = cached
+        mem = dict(_CATALOG_MEMORY)
+    if not mem:
+        return []
+
+    lookup_keys: list[str] = []
+    if custom_spec:
+        prov = str(custom_spec.get("provider") or "").strip().lower()
+        if prov:
+            lookup_keys.append(prov)
+        base_url = str(custom_spec.get("base_url") or "").strip().lower()
+        if base_url:
+            host = (urlparse(base_url).hostname or "").lower()
+            for suffix, mapped in _CATALOG_HOST_HINTS:
+                if host == suffix or host.endswith("." + suffix):
+                    lookup_keys.append(mapped)
+                    break
+    if agent_name:
+        lookup_keys.append(agent_name.strip().lower())
+
+    catalog_keys: list[str] = []
+    for lk in lookup_keys:
+        for ck in CATALOG_PROVIDER_MAP.get(lk, ()):
+            if ck not in catalog_keys:
+                catalog_keys.append(ck)
+        if lk in mem and lk not in catalog_keys:
+            catalog_keys.append(lk)
+
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for ck in catalog_keys:
+        for item in mem.get(ck) or ():
+            mid = item["id"]
+            if mid not in seen:
+                seen.add(mid)
+                out.append(dict(item))
+    return out[:60]
+
+
 def catalog() -> dict:
-    return {"groups": [{"id": g, "label": label} for g, label in GROUPS], "providers": PROVIDERS}
+    enriched = []
+    for p in PROVIDERS:
+        item = dict(p)
+        dyn = catalog_models_for(item.get("name") or item["id"], {"provider": item["id"], "base_url": item.get("base_url") or ""})
+        if dyn:
+            merged: list[str] = []
+            seen: set[str] = set()
+            for m in [d["id"] for d in dyn] + list(item.get("models") or ()):
+                if m not in seen:
+                    seen.add(m)
+                    merged.append(m)
+            item["models"] = merged[:40]
+        enriched.append(item)
+    return {"groups": [{"id": g, "label": label} for g, label in GROUPS], "providers": enriched}
