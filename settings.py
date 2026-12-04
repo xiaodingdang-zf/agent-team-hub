@@ -196,10 +196,31 @@ def _windows_acl_is_private(path: Path) -> bool | None:
 
 
 def _windows_harden_acl(path: Path) -> bool:
-    """Restrict `path` ACL to current user full control only. Returns True iff icacls exits 0."""
+    """Restrict `path` to the current user (plus SYSTEM/Administrators if already present).
+
+    `icacls /inheritance:r /grant:r` drops inherited ACEs and replaces the current user's
+    grant, but leaves other explicit ACEs in place, so any remaining foreign Allow SIDs are
+    removed explicitly. Returns True iff every step succeeded.
+    """
     current_sid = _windows_current_user_sid()
     res = subprocess.run(
         ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{current_sid}:F"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        return False
+    sids = _windows_allow_ace_sids(path)
+    if sids is None:
+        return False
+    allowed = {current_sid, _WINDOWS_SYSTEM_SID, _WINDOWS_ADMINS_SID}
+    extra = sorted({sid for sid in sids if sid not in allowed})
+    if not extra:
+        return True
+    res = subprocess.run(
+        ["icacls", str(path), "/remove:g", *(f"*{sid}" for sid in extra)],
         capture_output=True,
         text=True,
         timeout=15,

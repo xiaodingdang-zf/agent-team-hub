@@ -1534,6 +1534,43 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             self.assertFalse(target_secret.exists())
             self.assertFalse(target_secret.with_suffix(".env.tmp").exists())
 
+    def test_windows_harden_acl_removes_remaining_foreign_explicit_aces(self):
+        import subprocess as sp
+
+        hfile = self.base / "harden_target.env"
+        hfile.write_text("API_KEY=x\n", encoding="utf-8")
+        user_sid = "S-1-5-21-100-200-300-1003"
+        calls: list[list[str]] = []
+
+        def _run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return sp.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(settings_mod, "_windows_current_user_sid", return_value=user_sid),
+            mock.patch.object(settings_mod.subprocess, "run", side_effect=_run),
+            mock.patch.object(settings_mod, "_windows_allow_ace_sids", return_value=[user_sid, "S-1-5-32-545", "S-1-5-18", "S-1-1-0"]),
+        ):
+            self.assertTrue(settings_mod._windows_harden_acl(hfile))
+        self.assertEqual(calls[0], ["icacls", str(hfile), "/inheritance:r", "/grant:r", f"*{user_sid}:F"])
+        self.assertEqual(calls[1], ["icacls", str(hfile), "/remove:g", "*S-1-1-0", "*S-1-5-32-545"])
+
+        calls.clear()
+        with (
+            mock.patch.object(settings_mod, "_windows_current_user_sid", return_value=user_sid),
+            mock.patch.object(settings_mod.subprocess, "run", side_effect=_run),
+            mock.patch.object(settings_mod, "_windows_allow_ace_sids", return_value=[user_sid]),
+        ):
+            self.assertTrue(settings_mod._windows_harden_acl(hfile))
+        self.assertEqual(len(calls), 1)
+
+        with (
+            mock.patch.object(settings_mod, "_windows_current_user_sid", return_value=user_sid),
+            mock.patch.object(settings_mod.subprocess, "run", side_effect=_run),
+            mock.patch.object(settings_mod, "_windows_allow_ace_sids", return_value=None),
+        ):
+            self.assertFalse(settings_mod._windows_harden_acl(hfile))
+
     def test_windows_acl_check_is_not_cached_across_acl_only_changes(self):
         cfile = self.base / "acl_only_change_key.env"
         cfile.write_text("API_KEY=v1\n", encoding="utf-8")
