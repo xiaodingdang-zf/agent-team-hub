@@ -1158,14 +1158,17 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
         else:
             ok_win_host, reason_win_host = settings_mod.check_local_secret_file(kfile)
             self.assertTrue(ok_win_host)
-            self.assertEqual(reason_win_host, "windows_unverified_acl")
+            self.assertEqual(reason_win_host, "ok")
             _, fc_host, _ = settings_mod.load_revoked_bearer_state(self.base)
             self.assertTrue(fc_host)
-        # Windows local key check accepts regular file without pretending 0600 is a Windows ACL
-        with mock.patch.object(settings_mod, "_is_windows", return_value=True):
+        # Windows local key check verifies Windows ACLs without pretending 0600 is a Windows ACL
+        with (
+            mock.patch.object(settings_mod, "_is_windows", return_value=True),
+            mock.patch.object(settings_mod, "_windows_acl_is_private", return_value=True),
+        ):
             ok_win, reason_win = settings_mod.check_local_secret_file(kfile)
             self.assertTrue(ok_win)
-            self.assertEqual(reason_win, "windows_unverified_acl")
+            self.assertEqual(reason_win, "ok")
             st_mm, _ = adapters_mod.MiniMaxAdapter(kfile).check()
             self.assertEqual(st_mm, "available")
             # Remote credentials MUST remain strictly fail-closed on Windows!
@@ -1472,6 +1475,126 @@ class DesktopPackagingCheckpoint1Tests(unittest.TestCase):
             self.assertFalse(ready_file.exists())
         finally:
             os.close(fd)
+
+    def test_windows_acl_parsing_and_fail_closed_mocked(self):
+        import subprocess as sp
+
+        kfile = self.base / "mock_acl_key.env"
+        kfile.write_text("API_KEY=test_key_1234\n", encoding="utf-8")
+        user_sid = "S-1-5-21-100-200-300-1001"
+        whoami_csv = f'"DESKTOP\\\\tester","{user_sid}"\n'
+
+        def _run_private(cmd, **kwargs):
+            if cmd[0] == "whoami":
+                return sp.CompletedProcess(cmd, 0, whoami_csv, "")
+            self.assertEqual(kwargs.get("env", {}).get("ATH_ACL_PATH"), str(kfile))
+            return sp.CompletedProcess(cmd, 0, f"{user_sid}\nS-1-5-18\nS-1-5-32-544\n", "")
+
+        with mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_private):
+            settings_mod._windows_current_user_sid.cache_clear()
+            settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+            self.assertTrue(settings_mod._windows_acl_is_private(kfile))
+
+        for bad_sid in ("S-1-1-0", "S-1-5-32-545"):
+            def _run_open(cmd, _bad=bad_sid, **kwargs):
+                if cmd[0] == "whoami":
+                    return sp.CompletedProcess(cmd, 0, whoami_csv, "")
+                return sp.CompletedProcess(cmd, 0, f"{user_sid}\n{_bad}\n", "")
+
+            with mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_open):
+                settings_mod._windows_current_user_sid.cache_clear()
+                settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+                self.assertFalse(settings_mod._windows_acl_is_private(kfile))
+
+        with (
+            mock.patch.object(settings_mod, "_is_windows", return_value=True),
+            mock.patch.object(settings_mod.subprocess, "run", side_effect=OSError("no powershell")),
+        ):
+            settings_mod._windows_current_user_sid.cache_clear()
+            settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+            self.assertIsNone(settings_mod._windows_acl_is_private(kfile))
+            ok, reason = settings_mod.check_local_secret_file(kfile)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "windows_acl_unverified")
+
+        settings_mod._windows_current_user_sid.cache_clear()
+        settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+
+        target_secret = self.base / "fail_closed_secret.env"
+        with (
+            mock.patch.object(settings_mod, "_is_windows", return_value=True),
+            mock.patch.object(settings_mod, "_windows_harden_acl", return_value=False),
+        ):
+            with self.assertRaises(OSError):
+                settings_mod._write_private(target_secret, "API_KEY=secret\n")
+            self.assertFalse(target_secret.exists())
+            self.assertFalse(target_secret.with_suffix(".env.tmp").exists())
+
+    def test_windows_acl_cache_hits_and_invalidates_on_file_change(self):
+        import subprocess as sp
+
+        cfile = self.base / "cached_acl_key.env"
+        cfile.write_text("API_KEY=v1\n", encoding="utf-8")
+        user_sid = "S-1-5-21-100-200-300-1002"
+        whoami_csv = f'"DESKTOP\\\\tester","{user_sid}"\n'
+        counts = {"whoami": 0, "powershell": 0}
+
+        def _run_count(cmd, **kwargs):
+            if cmd[0] == "whoami":
+                counts["whoami"] += 1
+                return sp.CompletedProcess(cmd, 0, whoami_csv, "")
+            counts["powershell"] += 1
+            return sp.CompletedProcess(cmd, 0, f"{user_sid}\nS-1-5-18\n", "")
+
+        settings_mod._windows_current_user_sid.cache_clear()
+        settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+        try:
+            with (
+                mock.patch.object(settings_mod, "_is_windows", return_value=True),
+                mock.patch.object(settings_mod.subprocess, "run", side_effect=_run_count),
+            ):
+                self.assertEqual(settings_mod.check_local_secret_file(cfile), (True, "ok"))
+                self.assertEqual(settings_mod.check_local_secret_file(cfile), (True, "ok"))
+                self.assertEqual(counts["powershell"], 1)
+                self.assertEqual(counts["whoami"], 1)
+
+                cfile.write_text("API_KEY=v2_updated_content\n", encoding="utf-8")
+                self.assertEqual(settings_mod.check_local_secret_file(cfile), (True, "ok"))
+                self.assertEqual(counts["powershell"], 2)
+                self.assertEqual(counts["whoami"], 1)
+        finally:
+            settings_mod._windows_current_user_sid.cache_clear()
+            settings_mod._WINDOWS_ACL_PRIVATE_CACHE.clear()
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only real ACL test")
+    def test_windows_real_acl_hardening_and_recheck(self):
+        import subprocess as sp
+
+        cfg = self.base / "win_acl_cfg"
+        cfg.mkdir()
+        with mock.patch.dict(os.environ, {"AGENT_HUB_CONFIG": str(cfg)}):
+            settings_mod.save_key("minimax", "test_win_acl_key_123456")
+            kpath = settings_mod.key_file("minimax")
+            self.assertTrue(settings_mod._windows_acl_is_private(kpath))
+
+            grant = sp.run(
+                ["icacls", str(kpath), "/grant", "*S-1-5-32-545:R"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(grant.returncode, 0, grant.stderr)
+            self.assertFalse(settings_mod._windows_acl_is_private(kpath))
+
+            with mock.patch.object(settings_mod, "_windows_harden_acl", return_value=False):
+                ok_fail, reason_fail = settings_mod.check_local_secret_file(kpath)
+                self.assertFalse(ok_fail)
+                self.assertEqual(reason_fail, "windows_acl_open")
+
+            ok_fix, reason_fix = settings_mod.check_local_secret_file(kpath)
+            self.assertTrue(ok_fix)
+            self.assertEqual(reason_fix, "ok")
+            self.assertTrue(settings_mod._windows_acl_is_private(kpath))
 
 
 if __name__ == "__main__":

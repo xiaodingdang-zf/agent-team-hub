@@ -5,12 +5,16 @@ settings.json only keeps a 4-character hint so the UI can show which key is save
 """
 from __future__ import annotations
 
+import csv
+import functools
 import json
 import os
 import re
 import secrets
 import shlex
+import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -75,11 +79,105 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+_WINDOWS_SYSTEM_SID = "S-1-5-18"
+_WINDOWS_ADMINS_SID = "S-1-5-32-544"
+_WINDOWS_ACL_CACHE_LOCK = threading.Lock()
+_WINDOWS_ACL_PRIVATE_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+@functools.lru_cache(maxsize=1)
+def _windows_current_user_sid() -> str:
+    """Return the current Windows user's SID via `whoami /user /fo csv /nh`."""
+    res = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"whoami /user failed (rc={res.returncode})")
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        row = next(csv.reader([line]), [])
+        if len(row) >= 2 and row[1].strip().startswith("S-1-"):
+            return row[1].strip()
+    raise RuntimeError("Could not parse current user SID from whoami output")
+
+
+def _windows_acl_is_private(path: Path) -> bool | None:
+    """Return True if all Allow ACEs on `path` belong to current user, SYSTEM, or Administrators.
+    Returns False if any other SID has an Allow ACE (or no Allow ACEs exist),
+    or None if PowerShell/whoami verification could not execute.
+    """
+    try:
+        st = path.stat()
+        cache_key: tuple[str, int, int] | None = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        with _WINDOWS_ACL_CACHE_LOCK:
+            if _WINDOWS_ACL_PRIVATE_CACHE.get(cache_key):
+                return True
+    try:
+        current_sid = _windows_current_user_sid()
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return None
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$acl = Get-Acl -LiteralPath $env:ATH_ACL_PATH\n"
+        "foreach ($ace in $acl.Access) {\n"
+        "  if ($ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {\n"
+        "    $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value\n"
+        "  }\n"
+        "}"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env={**os.environ, "ATH_ACL_PATH": str(path)},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    sids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not sids:
+        return False
+    allowed = {current_sid, _WINDOWS_SYSTEM_SID, _WINDOWS_ADMINS_SID}
+    is_private = all(sid in allowed for sid in sids)
+    if is_private and cache_key is not None:
+        with _WINDOWS_ACL_CACHE_LOCK:
+            if len(_WINDOWS_ACL_PRIVATE_CACHE) >= 256:
+                _WINDOWS_ACL_PRIVATE_CACHE.clear()
+            _WINDOWS_ACL_PRIVATE_CACHE[cache_key] = True
+    return is_private
+
+
+def _windows_harden_acl(path: Path) -> bool:
+    """Restrict `path` ACL to current user full control only. Returns True iff icacls exits 0."""
+    current_sid = _windows_current_user_sid()
+    res = subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{current_sid}:F"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 def check_local_secret_file(path: Path) -> tuple[bool, str]:
     """Validate a local API key / webhook file.
     On POSIX, strictly enforces regular file + mode 0o600.
-    On Windows, verifies regular file without pretending POSIX 0600 bits are Windows ACLs
-    (remote companion credentials remain strictly fail-closed on Windows via _has_private_file_mode).
+    On Windows, verifies Allow ACEs are restricted to current user / SYSTEM / Administrators,
+    attempting one icacls hardening pass if open and failing closed otherwise.
     """
     try:
         st = path.stat()
@@ -88,7 +186,23 @@ def check_local_secret_file(path: Path) -> tuple[bool, str]:
     if not path.is_file():
         return False, "not_file"
     if _is_windows():
-        return True, "windows_unverified_acl"
+        priv = _windows_acl_is_private(path)
+        if priv is None:
+            return False, "windows_acl_unverified"
+        if priv:
+            return True, "ok"
+        try:
+            hardened = _windows_harden_acl(path)
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            return False, "windows_acl_unverified"
+        if not hardened:
+            return False, "windows_acl_open"
+        priv_after = _windows_acl_is_private(path)
+        if priv_after is None:
+            return False, "windows_acl_unverified"
+        if priv_after:
+            return True, "ok"
+        return False, "windows_acl_open"
     if (st.st_mode & 0o777) != 0o600:
         return False, "bad_mode"
     return True, "ok"
@@ -365,10 +479,24 @@ def _write_private(path: Path, text: str):
         os.chmod(path.parent, 0o700)
     tmp = path.with_suffix(path.suffix + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if _is_windows():
+        os.close(fd)
+        try:
+            if not _windows_harden_acl(tmp):
+                raise OSError(f"Failed to harden Windows ACL for {tmp}")
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return
     with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(text)
     os.replace(tmp, path)
-    if not _is_windows():
-        os.chmod(path, 0o600)
+    os.chmod(path, 0o600)
 
 
 def save(data: dict):
